@@ -9,14 +9,15 @@ pub const DEFAULT_IDLE_MAX_LOAD_PERCENT: u8 = 80;
 pub const DEFAULT_IDLE_MAX_PSI_PERCENT: u8 = 50;
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const PARKED_POLL: Duration = Duration::from_millis(200);
-const SMOOTHING: f64 = 0.5;
 const FULL_SPEED: u32 = 1000;
 const WORKER_NICE: i32 = 19;
 const CGROUP_REFRESH_SAMPLES: u32 = 30;
-const THROTTLE_SMOOTHING: f64 = 0.2;
+const LOAD_TAU_SECS: f64 = 2.0;
+const THROTTLE_TAU_SECS: f64 = 4.0;
 const THROTTLE_ZERO_AT_TIME_FRACTION: f64 = 0.5;
 const TEMP_FLOOR_C: f64 = 30.0;
-const TEMP_SMOOTHING: f64 = 0.2;
+const TEMP_TAU_SECS: f64 = 4.0;
+const SPEED_TAU_SECS: f64 = 3.0;
 pub const DEFAULT_TJMAX_C: u8 = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -327,19 +328,22 @@ impl IdleGate {
     }
 }
 
-struct Smoothed {
+struct Ema {
     value: Option<f64>,
-    alpha: f64,
+    tau_secs: f64,
 }
 
-impl Smoothed {
-    fn new(alpha: f64) -> Self {
-        Self { value: None, alpha }
+impl Ema {
+    fn new(tau_secs: f64) -> Self {
+        Self {
+            value: None,
+            tau_secs,
+        }
     }
 
-    fn push(&mut self, raw: f64) -> f64 {
+    fn push(&mut self, raw: f64, dt_secs: f64) -> f64 {
         let v = match self.value {
-            Some(s) => s + (raw - s) * self.alpha,
+            Some(prev) => prev + (raw - prev) * ema_alpha(dt_secs, self.tau_secs),
             None => raw,
         };
         self.value = Some(v);
@@ -347,11 +351,18 @@ impl Smoothed {
     }
 }
 
+pub fn ema_alpha(dt_secs: f64, tau_secs: f64) -> f64 {
+    if tau_secs <= 0.0 {
+        return 1.0;
+    }
+    1.0 - (-dt_secs.max(0.0) / tau_secs).exp()
+}
+
 struct PsiSampler {
     paths: Vec<PathBuf>,
     prev: HashMap<PathBuf, u64>,
     samples_since_refresh: u32,
-    smoothed: Smoothed,
+    ema: Ema,
 }
 
 impl PsiSampler {
@@ -360,7 +371,7 @@ impl PsiSampler {
             paths: Vec::new(),
             prev: HashMap::new(),
             samples_since_refresh: CGROUP_REFRESH_SAMPLES,
-            smoothed: Smoothed::new(SMOOTHING),
+            ema: Ema::new(LOAD_TAU_SECS),
         }
     }
 
@@ -406,17 +417,18 @@ impl PsiSampler {
             next.insert(path.clone(), total);
         }
         self.prev = next;
-        worst.map(|w| self.smoothed.push(w))
+        worst.map(|w| self.ema.push(w, elapsed.as_secs_f64()))
     }
 }
 
 fn sample_loop(gate: Weak<IdleGate>) {
     let mut prev_cpu = read_cpu_times();
-    let mut load = Smoothed::new(SMOOTHING);
-    let mut temp_avg = Smoothed::new(TEMP_SMOOTHING);
+    let mut load = Ema::new(LOAD_TAU_SECS);
+    let mut temp_avg = Ema::new(TEMP_TAU_SECS);
     let mut tjmax_cache: Option<f64> = None;
     let mut psi = PsiSampler::new();
-    let mut throttle_avg = Smoothed::new(THROTTLE_SMOOTHING);
+    let mut throttle_avg = Ema::new(THROTTLE_TAU_SECS);
+    let mut speed_avg = Ema::new(SPEED_TAU_SECS);
     let mut prev_throttle = read_throttle_sample();
     let mut last_tick = Instant::now();
     let mut last_logged = u32::MAX;
@@ -427,9 +439,11 @@ fn sample_loop(gate: Weak<IdleGate>) {
         let elapsed = last_tick.elapsed();
         last_tick = Instant::now();
 
+        let dt = elapsed.as_secs_f64();
+
         let cur_cpu = read_cpu_times();
         let load_pct = match (prev_cpu, cur_cpu) {
-            (Some(p), Some(c)) => foreign_load(p, c).map(|l| load.push(l) * 100.0),
+            (Some(p), Some(c)) => foreign_load(p, c).map(|l| load.push(l, dt) * 100.0),
             _ => None,
         };
         prev_cpu = cur_cpu;
@@ -444,11 +458,7 @@ fn sample_loop(gate: Weak<IdleGate>) {
 
         let cur_throttle = read_throttle_sample();
         let throttle_time = match (prev_throttle, cur_throttle) {
-            (Some(p), Some(c)) => throttle_avg.push(throttled_time_fraction(
-                p,
-                c,
-                elapsed.as_secs_f64() * 1000.0,
-            )),
+            (Some(p), Some(c)) => throttle_avg.push(throttled_time_fraction(p, c, dt * 1000.0), dt),
             _ => 0.0,
         };
         prev_throttle = cur_throttle;
@@ -457,7 +467,7 @@ fn sample_loop(gate: Weak<IdleGate>) {
             if tjmax_cache.is_none() {
                 tjmax_cache = crit;
             }
-            temp_avg.push(t)
+            temp_avg.push(t, dt)
         });
         let tjmax = cfg
             .max_temp_c
@@ -467,7 +477,8 @@ fn sample_loop(gate: Weak<IdleGate>) {
         let temp_frac = temp.map_or(0.0, |t| temp_fraction(t, tjmax));
         let thermal_frac = governor_frac.max(temp_frac);
 
-        let speed = speed_from_fractions(&[load_frac, psi_frac, thermal_frac]);
+        let target = speed_from_fractions(&[load_frac, psi_frac, thermal_frac]);
+        let speed = speed_avg.push(f64::from(target), dt).round() as u32;
         gate.speed_permille.store(speed, Ordering::Relaxed);
 
         let bucket = speed / 100;
@@ -638,9 +649,10 @@ mod tests {
         };
         let f = throttled_time_fraction(prev, blip, 1000.0);
         assert!((f - 0.227).abs() < 1e-9);
-        let mut avg = Smoothed::new(THROTTLE_SMOOTHING);
-        let smoothed = avg.push(0.0) * 0.8 + f * 0.2;
-        assert!(throttle_fraction(smoothed) < 0.1);
+        let mut avg = Ema::new(THROTTLE_TAU_SECS);
+        avg.push(0.0, 1.0);
+        let smoothed = avg.push(f, 1.0);
+        assert!(throttle_fraction(smoothed) < 0.25);
     }
 
     #[test]
@@ -661,6 +673,40 @@ mod tests {
         let none = throttled_time_fraction(cur, cur, 1000.0);
         assert_eq!(none, 0.0);
         assert_eq!(throttled_time_fraction(prev, cur, 0.0), 0.0);
+    }
+
+    #[test]
+    fn ema_alpha_depends_on_elapsed_time_and_tau() {
+        assert_eq!(ema_alpha(1.0, 0.0), 1.0);
+        assert_eq!(ema_alpha(0.0, 2.0), 0.0);
+        let a1 = ema_alpha(1.0, 2.0);
+        assert!((a1 - (1.0 - (-0.5f64).exp())).abs() < 1e-12);
+        let two_half = 1.0 - (1.0 - ema_alpha(0.5, 2.0)).powi(2);
+        assert!((two_half - a1).abs() < 1e-12);
+    }
+
+    #[test]
+    fn ema_converges_smoothly_without_overshoot() {
+        let mut e = Ema::new(3.0);
+        assert_eq!(e.push(1000.0, 1.0), 1000.0);
+        let mut prev = 1000.0;
+        for _ in 0..30 {
+            let v = e.push(0.0, 1.0);
+            assert!(v < prev && v >= 0.0);
+            prev = v;
+        }
+        assert!(prev < 1.0);
+    }
+
+    #[test]
+    fn ema_step_response_hits_63_percent_after_one_tau() {
+        let mut e = Ema::new(4.0);
+        e.push(0.0, 1.0);
+        let mut v = 0.0;
+        for _ in 0..4 {
+            v = e.push(1.0, 1.0);
+        }
+        assert!((v - (1.0 - (-1.0f64).exp())).abs() < 1e-9);
     }
 
     #[test]
