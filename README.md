@@ -100,7 +100,7 @@ Both `scruple node` and `scruple-gui` default to `--network mainnet` with discov
   --full-mem
 ```
 
-Add `--idle` to mine only with spare CPU: `--threads` (default: all logical CPUs) is the maximum, workers run at nice 19 and the number of active threads scales down linearly as other processes use more CPU, reaching zero at 80% (Linux, read from `/proc/stat`) and coming back as load falls. Thread count follows the worst of three signals: other-process CPU load (zero threads at 80%, `--idle-max-load`), CPU pressure stall from every cgroup except the miner's own (zero at 50%, `--idle-max-psi`), and thermal state (kernel throttle events always back off; `--idle-max-temp <C>` ramps to zero over the 10 C below the limit). Works with `--continuous` and `--pool`; the GUI has the same option under the miner controls.
+Add `--idle` to mine only with spare CPU. `--threads` (default: all logical CPUs) is the maximum; the number of active threads scales down smoothly (exponential moving averages) to zero as the worst enabled signal rises, and comes back as it falls. Signals: other-process CPU load (`--idle-max-load`, zero threads at 80%, all platforms, our own usage excluded), CPU pressure stall (`--idle-max-psi`, zero at 50%, Linux cgroups PSI, other cgroups only), and thermal state (Linux: package temperature on a log scale of headroom to TjMax plus kernel throttle time, `--idle-max-temp` sets TjMax; macOS: the system thermal pressure level; Windows: clock limit versus max). Switch a signal off with `--no-idle-load`, `--no-idle-psi` or `--no-idle-thermal`, for example to let the CPU manage its own heat. A signal a platform cannot read shows as `n/a` and is ignored.
 
 Or launch the unified Sparrow-grade desktop wallet & embedded full node (`scruple-gui`):
 
