@@ -205,6 +205,7 @@ pub struct PoolMineConfig {
     pub full_mem: bool,
     pub reconnect_delay: Duration,
     pub expected_network: Option<Network>,
+    pub idle_max_load_percent: Option<u8>,
 }
 
 impl PoolMineConfig {
@@ -223,7 +224,13 @@ impl PoolMineConfig {
             full_mem,
             reconnect_delay: Duration::from_secs(2),
             expected_network: None,
+            idle_max_load_percent: None,
         }
+    }
+
+    pub fn with_idle_max_load(mut self, percent: Option<u8>) -> Self {
+        self.idle_max_load_percent = percent;
+        self
     }
 
     pub fn with_network(mut self, network: Network) -> Self {
@@ -676,9 +683,11 @@ pub fn run_pool_miner_with_telemetry(
         let best_w = Arc::clone(&telemetry.best_difficulty);
         let live_diff_w = Arc::clone(&live_share_diff);
         let share_out = share_tx;
+        let idle_max_load = config.idle_max_load_percent;
         let prio_out = Arc::clone(&priority_blocks);
         thread::spawn(move || {
             let mut rx_miner = RandomXMiner::new(mode);
+            rx_miner.set_idle_gate(idle_max_load.map(crate::idle::IdleGate::start));
             let mut last_seed: Option<Hash32> = None;
             while !stop_w.load(Ordering::Relaxed) && !done_w.load(Ordering::Relaxed) {
                 let first_job = match job_rx.recv_timeout(Duration::from_millis(200)) {

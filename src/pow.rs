@@ -8,6 +8,7 @@ use randomx_rs::{RandomXCache, RandomXDataset, RandomXFlag, RandomXVM};
 use thiserror::Error;
 
 use crate::crypto::{blake3_domain, Hash32};
+use crate::idle::IdleGate;
 use crate::params::{NetworkParams, LWMA_WINDOW, RANDOMX_EPOCH_LAG, RANDOMX_EPOCH_LENGTH};
 use crate::types::BlockHeader;
 
@@ -646,6 +647,7 @@ pub struct RandomXMiner {
     mode: RandomXMode,
     flags: RandomXFlag,
     alloc: MinerAllocState<RealRxBackend>,
+    idle: Option<Arc<IdleGate>>,
 }
 
 impl RandomXMiner {
@@ -655,7 +657,12 @@ impl RandomXMiner {
             mode,
             flags,
             alloc: MinerAllocState::default(),
+            idle: None,
         }
+    }
+
+    pub fn set_idle_gate(&mut self, gate: Option<Arc<IdleGate>>) {
+        self.idle = gate;
     }
 
     pub fn mode(&self) -> RandomXMode {
@@ -761,7 +768,16 @@ impl RandomXMiner {
             let vm = self.create_worker_vm()?;
             let mut hdr = template_header;
             let mut hdr_bytes = hdr.to_bytes();
+            if let Some(g) = &self.idle {
+                g.lower_current_thread_priority();
+            }
             while !cancel.load(Ordering::Acquire) {
+                if let Some(g) = &self.idle {
+                    g.wait_while_paused(&cancel);
+                    if cancel.load(Ordering::Acquire) {
+                        break;
+                    }
+                }
                 hdr_bytes[BlockHeader::NONCE_OFFSET..BlockHeader::BYTE_LEN]
                     .copy_from_slice(&hdr.nonce.to_le_bytes());
                 let out = vm
@@ -788,9 +804,11 @@ impl RandomXMiner {
         let flags = self.flags;
         let shared_cache = self.alloc.cache.clone();
         let shared_dataset = self.alloc.dataset.clone();
+        let idle = self.idle.clone();
 
         let mut handles = Vec::with_capacity(worker_count);
         for worker_idx in 0..worker_count {
+            let idle_w = idle.clone();
             let cancel_w = Arc::clone(&cancel);
             let found_w = Arc::clone(&found_flag);
             let counter_w = Arc::clone(&hash_counter);
@@ -826,7 +844,16 @@ impl RandomXMiner {
                 };
 
                 let mut hdr_bytes = hdr.to_bytes();
+                if let Some(g) = &idle_w {
+                    g.lower_current_thread_priority();
+                }
                 while !cancel_w.load(Ordering::Acquire) && !found_w.load(Ordering::Acquire) {
+                    if let Some(g) = &idle_w {
+                        g.wait_while_paused(&cancel_w);
+                        if cancel_w.load(Ordering::Acquire) {
+                            break;
+                        }
+                    }
                     hdr_bytes[BlockHeader::NONCE_OFFSET..BlockHeader::BYTE_LEN]
                         .copy_from_slice(&hdr.nonce.to_le_bytes());
                     let out = match vm.calculate_hash(&hdr_bytes) {
@@ -995,9 +1022,11 @@ impl RandomXMiner {
         let flags = self.flags;
         let shared_cache = self.alloc.cache.clone();
         let shared_dataset = self.alloc.dataset.clone();
+        let idle = self.idle.clone();
 
         let mut handles = Vec::with_capacity(worker_count);
         for worker_idx in 0..worker_count {
+            let idle_w = idle.clone();
             let cancel_w = Arc::clone(&cancel);
             let counter_w = Arc::clone(&hash_counter);
             let best_w = best_diff.clone();
@@ -1046,7 +1075,16 @@ impl RandomXMiner {
                     .map(|b| b.load(Ordering::Relaxed))
                     .unwrap_or(0);
 
+                if let Some(g) = &idle_w {
+                    g.lower_current_thread_priority();
+                }
                 while !cancel_w.load(Ordering::Acquire) {
+                    if let Some(g) = &idle_w {
+                        g.wait_while_paused(&cancel_w);
+                        if cancel_w.load(Ordering::Acquire) {
+                            break;
+                        }
+                    }
                     if let Some(ref d_atom) = live_diff_w {
                         let d = d_atom.load(Ordering::Relaxed);
                         if d > 0 && d != cached_diff {
@@ -1274,6 +1312,42 @@ mod tests {
             genesis_randomx_seed(&p_main),
             genesis_randomx_seed(&p_main_ts)
         );
+    }
+
+    #[test]
+    fn paused_idle_gate_stops_hashing_until_resumed() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let seed = genesis_randomx_seed(&params);
+        let template = BlockHeader {
+            version: 1,
+            prev_hash: [0xaa; 32],
+            merkle_root: [0xbb; 32],
+            timestamp: params.genesis_timestamp + 10,
+            target_bits: 0x1d00ffff,
+            nonce: 0,
+        };
+        let gate = IdleGate::manual(true);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let hashes = Arc::new(AtomicU64::new(0));
+        let (cancel_t, hashes_t, gate_t) =
+            (Arc::clone(&cancel), Arc::clone(&hashes), Arc::clone(&gate));
+        let worker = thread::spawn(move || {
+            let mut miner = RandomXMiner::new(RandomXMode::Light);
+            miner.set_idle_gate(Some(gate_t));
+            miner.mine_header(seed, template, 2, cancel_t, hashes_t)
+        });
+        thread::sleep(std::time::Duration::from_millis(4000));
+        assert_eq!(hashes.load(Ordering::Relaxed), 0);
+        gate.set_paused(false);
+        thread::sleep(std::time::Duration::from_millis(1500));
+        assert!(hashes.load(Ordering::Relaxed) > 0);
+        gate.set_paused(true);
+        thread::sleep(std::time::Duration::from_millis(500));
+        let frozen = hashes.load(Ordering::Relaxed);
+        thread::sleep(std::time::Duration::from_millis(1000));
+        assert_eq!(hashes.load(Ordering::Relaxed), frozen);
+        cancel.store(true, Ordering::SeqCst);
+        assert!(worker.join().unwrap().unwrap().is_none());
     }
 
     #[test]

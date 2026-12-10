@@ -22,6 +22,7 @@ blake3 = "1.5"
 chacha20poly1305 = "0.10"
 clap = { version = "4.5", features = ["derive"] }
 hex = "0.4"
+libc = "0.2"
 rand = "0.8"
 rand_chacha = "0.3"
 randomx-rs = "1.6"

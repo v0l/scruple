@@ -701,6 +701,7 @@ fn continuous_miner_rpc_roundtrip_and_cli_binary() {
         max_blocks: Some(1),
         poll_interval: Duration::from_millis(300),
         stats_interval: Duration::from_secs(1),
+        idle_max_load_percent: None,
     };
     let stop = Arc::new(AtomicBool::new(false));
     let stats = run_continuous_miner(&cfg, stop).expect("run_continuous_miner failed");

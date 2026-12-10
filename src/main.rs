@@ -210,6 +210,12 @@ enum Commands {
         /// Enable RandomX Full-Memory mode (~2 GB RAM dataset shared across threads for 5-10x faster CPU mining)
         #[arg(long, default_value_t = false)]
         full_mem: bool,
+        /// Mine only with idle CPU: pause when other processes use more than --idle-max-load percent of the CPU (Linux), and run workers at nice 19
+        #[arg(long, default_value_t = false)]
+        idle: bool,
+        /// Pause threshold for --idle as a percent of total CPU used by other processes (implies --idle)
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=100))]
+        idle_max_load: Option<u8>,
     },
     /// Show mature, immature, and pending outgoing balances for a wallet
     Balance {
@@ -2011,7 +2017,17 @@ fn run() -> Result<(), String> {
             worker,
             threads,
             full_mem,
+            idle,
+            idle_max_load,
         } => {
+            let idle_max_load = if idle || idle_max_load.is_some() {
+                if !scruple::idle::idle_detection_supported() {
+                    eprintln!("[warn] idle mining needs Linux /proc/stat; load-based pausing is unavailable on this platform");
+                }
+                Some(idle_max_load.unwrap_or(scruple::idle::DEFAULT_IDLE_MAX_LOAD_PERCENT))
+            } else {
+                None
+            };
             if let Some(pool_url) = pool {
                 if rpc.is_some() || cookie.is_some() {
                     eprintln!(
@@ -2082,7 +2098,8 @@ fn run() -> Result<(), String> {
                 };
                 let cfg =
                     PoolMineConfig::new(pool_url, reward_address, worker, threads.max(1), full_mem)
-                        .with_network(net);
+                        .with_network(net)
+                        .with_idle_max_load(idle_max_load);
                 let res = run_pool_miner(&cfg, stop);
                 bridge_done.store(true, Ordering::SeqCst);
                 let _ = stop_bridge.join();
@@ -2211,6 +2228,7 @@ fn run() -> Result<(), String> {
                     max_blocks: blocks,
                     poll_interval: Duration::from_secs(2),
                     stats_interval: Duration::from_secs(5),
+                    idle_max_load_percent: idle_max_load,
                 };
                 let res = run_continuous_miner_with_payout(&cfg, stop, |accepted_h, used_addr| {
                     let Some(mw) = mining_wallet.as_mut() else {

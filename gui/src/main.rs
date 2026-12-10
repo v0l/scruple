@@ -496,6 +496,8 @@ pub(crate) struct ScrupleApp {
     pub(crate) max_threads: usize,
     pub(crate) miner_threads: usize,
     pub(crate) miner_full_mem: bool,
+    pub(crate) miner_idle_only: bool,
+    pub(crate) miner_idle_max_load: u8,
     pub(crate) miner_pool_mode: bool,
     pub(crate) saved_pools: Vec<SavedPoolEntry>,
     pub(crate) selected_pool_idx: usize,
@@ -596,6 +598,8 @@ impl ScrupleApp {
             max_threads,
             miner_threads: default_threads,
             miner_full_mem: false,
+            miner_idle_only: false,
+            miner_idle_max_load: scruple::idle::DEFAULT_IDLE_MAX_LOAD_PERCENT,
             miner_pool_mode: !saved_pools.is_empty(),
             saved_pools,
             selected_pool_idx: 0,
@@ -986,6 +990,7 @@ impl ScrupleApp {
             known_used.clone(),
             threads,
             full_mem,
+            self.idle_max_load(),
         ));
 
         let mode_label = if full_mem {
@@ -996,6 +1001,10 @@ impl ScrupleApp {
         self.set_ok(format!(
             "RandomX solo miner started ({threads} threads, {mode_label}; payout rotates per found block)."
         ));
+    }
+
+    pub(crate) fn idle_max_load(&self) -> Option<u8> {
+        self.miner_idle_only.then_some(self.miner_idle_max_load)
     }
 
     pub(crate) fn mine_single_block(&mut self, known_used: &HashSet<Hash32>) {
@@ -1025,6 +1034,7 @@ impl ScrupleApp {
             known_used.clone(),
             threads,
             full_mem,
+            self.idle_max_load(),
         ));
 
         self.set_ok(format!(
@@ -1164,6 +1174,7 @@ impl ScrupleApp {
             Arc::clone(&self.miner),
             threads,
             full_mem,
+            self.idle_max_load(),
         ));
         let mode_label = if full_mem {
             "Full-Memory 2 GB"

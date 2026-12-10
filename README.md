@@ -100,6 +100,8 @@ Both `scruple node` and `scruple-gui` default to `--network mainnet` with discov
   --full-mem
 ```
 
+Add `--idle` to mine only with spare CPU: workers run at nice 19 and pause while other processes use more than 25% of the CPU (Linux, read from `/proc/stat`), resuming after 3 quiet seconds. Change the threshold with `--idle-max-load <percent>`. Works with `--continuous` and `--pool`; the GUI has the same option under the miner controls.
+
 Or launch the unified Sparrow-grade desktop wallet & embedded full node (`scruple-gui`):
 
 ```bash

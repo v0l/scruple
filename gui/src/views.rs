@@ -1122,6 +1122,32 @@ impl ScrupleApp {
                             ) {
                                 self.miner_full_mem = full_mem;
                             }
+
+                            ui.checkbox(
+                                &mut self.miner_idle_only,
+                                "Mine only with idle CPU (pause when other apps are busy)",
+                            );
+                            if self.miner_idle_only {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("Pause above")
+                                            .font(FontId::new(12.5, font_semibold()))
+                                            .color(p.text_secondary),
+                                    );
+                                    ui.add(
+                                        egui::Slider::new(&mut self.miner_idle_max_load, 1..=100)
+                                            .integer()
+                                            .suffix("% other CPU use"),
+                                    );
+                                });
+                                if !scruple::idle::idle_detection_supported() {
+                                    ui.label(
+                                        RichText::new("Load detection needs Linux; mining will not pause on this system.")
+                                            .font(FontId::new(11.5, font_semibold()))
+                                            .color(p.text_secondary),
+                                    );
+                                }
+                            }
                         });
                     });
 
