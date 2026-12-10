@@ -210,12 +210,18 @@ enum Commands {
         /// Enable RandomX Full-Memory mode (~2 GB RAM dataset shared across threads for 5-10x faster CPU mining)
         #[arg(long, default_value_t = false)]
         full_mem: bool,
-        /// Mine only with idle CPU: scale worker threads down to zero as other processes approach --idle-max-load percent of the CPU (Linux), and run workers at nice 19
+        /// Mine only with spare CPU: scale worker threads down to zero as other-process CPU load, CPU pressure (PSI) or thermal throttling rises (Linux), worst signal wins; workers run at nice 19
         #[arg(long, default_value_t = false)]
         idle: bool,
-        /// Other-process CPU percent at which mining threads reach zero, default 80 (implies --idle)
+        /// Other-process CPU load percent at which mining threads reach zero, default 80 (implies --idle)
         #[arg(long, value_parser = clap::value_parser!(u8).range(1..=100))]
         idle_max_load: Option<u8>,
+        /// CPU pressure stall (PSI some, other cgroups) percent at which threads reach zero, default 50 (implies --idle)
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=100))]
+        idle_max_psi: Option<u8>,
+        /// CPU temperature in C at which threads reach zero, ramping down over the 10 C before (implies --idle); thermal throttle events always back off
+        #[arg(long, value_parser = clap::value_parser!(u8).range(30..=110))]
+        idle_max_temp: Option<u8>,
     },
     /// Show mature, immature, and pending outgoing balances for a wallet
     Balance {
@@ -2025,12 +2031,23 @@ fn run() -> Result<(), String> {
             full_mem,
             idle,
             idle_max_load,
+            idle_max_psi,
+            idle_max_temp,
         } => {
-            let idle_max_load = if idle || idle_max_load.is_some() {
+            let idle_cfg = if idle
+                || idle_max_load.is_some()
+                || idle_max_psi.is_some()
+                || idle_max_temp.is_some()
+            {
                 if !scruple::idle::idle_detection_supported() {
-                    eprintln!("[warn] idle mining needs Linux /proc/stat; load-based pausing is unavailable on this platform");
+                    eprintln!("[warn] idle mining needs Linux; load, pressure and thermal scaling are unavailable on this platform");
                 }
-                Some(idle_max_load.unwrap_or(scruple::idle::DEFAULT_IDLE_MAX_LOAD_PERCENT))
+                Some(
+                    scruple::idle::IdleConfig::default()
+                        .with_max_load(idle_max_load)
+                        .with_max_psi(idle_max_psi)
+                        .with_max_temp(idle_max_temp),
+                )
             } else {
                 None
             };
@@ -2105,7 +2122,7 @@ fn run() -> Result<(), String> {
                 let cfg =
                     PoolMineConfig::new(pool_url, reward_address, worker, threads.max(1), full_mem)
                         .with_network(net)
-                        .with_idle_max_load(idle_max_load);
+                        .with_idle(idle_cfg);
                 let res = run_pool_miner(&cfg, stop);
                 bridge_done.store(true, Ordering::SeqCst);
                 let _ = stop_bridge.join();
@@ -2234,7 +2251,7 @@ fn run() -> Result<(), String> {
                     max_blocks: blocks,
                     poll_interval: Duration::from_secs(2),
                     stats_interval: Duration::from_secs(5),
-                    idle_max_load_percent: idle_max_load,
+                    idle: idle_cfg,
                 };
                 let res = run_continuous_miner_with_payout(&cfg, stop, |accepted_h, used_addr| {
                     let Some(mw) = mining_wallet.as_mut() else {

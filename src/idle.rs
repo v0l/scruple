@@ -1,14 +1,59 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Weak};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_IDLE_MAX_LOAD_PERCENT: u8 = 80;
+pub const DEFAULT_IDLE_MAX_PSI_PERCENT: u8 = 50;
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const PARKED_POLL: Duration = Duration::from_millis(200);
-const LOAD_SMOOTHING: f64 = 0.5;
+const SMOOTHING: f64 = 0.5;
 const FULL_SPEED: u32 = 1000;
 const WORKER_NICE: i32 = 19;
+const CGROUP_REFRESH_SAMPLES: u32 = 30;
+const THROTTLE_STEP_UP: f64 = 0.25;
+const THROTTLE_STEP_DOWN: f64 = 0.02;
+const TEMP_RAMP_DEGREES: f64 = 10.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdleConfig {
+    pub max_load_percent: u8,
+    pub max_psi_percent: u8,
+    pub max_temp_c: Option<u8>,
+}
+
+impl Default for IdleConfig {
+    fn default() -> Self {
+        Self {
+            max_load_percent: DEFAULT_IDLE_MAX_LOAD_PERCENT,
+            max_psi_percent: DEFAULT_IDLE_MAX_PSI_PERCENT,
+            max_temp_c: None,
+        }
+    }
+}
+
+impl IdleConfig {
+    pub fn with_max_load(mut self, percent: Option<u8>) -> Self {
+        if let Some(p) = percent {
+            self.max_load_percent = p.clamp(1, 100);
+        }
+        self
+    }
+
+    pub fn with_max_psi(mut self, percent: Option<u8>) -> Self {
+        if let Some(p) = percent {
+            self.max_psi_percent = p.clamp(1, 100);
+        }
+        self
+    }
+
+    pub fn with_max_temp(mut self, celsius: Option<u8>) -> Self {
+        self.max_temp_c = celsius;
+        self
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CpuTimes {
@@ -52,26 +97,56 @@ pub fn foreign_load(prev: CpuTimes, cur: CpuTimes) -> Option<f64> {
     Some(busy as f64 / total as f64)
 }
 
-#[cfg(target_os = "linux")]
-fn read_cpu_times() -> Option<CpuTimes> {
-    parse_proc_stat(&std::fs::read_to_string("/proc/stat").ok()?)
+pub fn parse_pressure_some_total(text: &str) -> Option<u64> {
+    let line = text.lines().find(|l| l.starts_with("some "))?;
+    line.split_whitespace()
+        .find_map(|f| f.strip_prefix("total="))?
+        .parse()
+        .ok()
 }
 
-#[cfg(not(target_os = "linux"))]
-fn read_cpu_times() -> Option<CpuTimes> {
-    None
+pub fn own_cgroup_path(proc_self_cgroup: &str) -> Option<String> {
+    proc_self_cgroup
+        .lines()
+        .find_map(|l| l.strip_prefix("0::"))
+        .map(|p| p.trim().to_string())
 }
 
-pub fn idle_detection_supported() -> bool {
-    read_cpu_times().is_some()
-}
-
-pub fn speed_permille(load: f64, zero_at_load: f64) -> u32 {
-    if zero_at_load <= 0.0 || load >= zero_at_load {
-        return 0;
+pub fn sibling_pressure_files(root: &Path, own: &str) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut cur = root.to_path_buf();
+    for comp in own.split('/').filter(|c| !c.is_empty()) {
+        if let Ok(entries) = std::fs::read_dir(&cur) {
+            for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy() == comp {
+                    continue;
+                }
+                let file = entry.path().join("cpu.pressure");
+                if file.is_file() {
+                    files.push(file);
+                }
+            }
+        }
+        cur = cur.join(comp);
     }
-    let frac = 1.0 - load.max(0.0) / zero_at_load;
-    (frac * f64::from(FULL_SPEED)).round() as u32
+    files.sort();
+    files
+}
+
+pub fn pressure_fraction(value: f64, zero_at: f64) -> f64 {
+    if zero_at <= 0.0 {
+        return 1.0;
+    }
+    (value / zero_at).clamp(0.0, 1.0)
+}
+
+pub fn temp_fraction(temp_c: f64, max_c: f64) -> f64 {
+    ((temp_c - (max_c - TEMP_RAMP_DEGREES)) / TEMP_RAMP_DEGREES).clamp(0.0, 1.0)
+}
+
+pub fn speed_from_fractions(fractions: &[f64]) -> u32 {
+    let worst = fractions.iter().copied().fold(0.0_f64, f64::max);
+    ((1.0 - worst.clamp(0.0, 1.0)) * f64::from(FULL_SPEED)).round() as u32
 }
 
 pub fn workers_allowed(total: usize, permille: u32) -> usize {
@@ -79,24 +154,123 @@ pub fn workers_allowed(total: usize, permille: u32) -> usize {
     n as usize
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ThrottleGovernor {
+    frac: f64,
+}
+
+impl ThrottleGovernor {
+    pub fn update(&mut self, throttle_events: u64) -> f64 {
+        if throttle_events > 0 {
+            self.frac = (self.frac + THROTTLE_STEP_UP).min(1.0);
+        } else {
+            self.frac = (self.frac - THROTTLE_STEP_DOWN).max(0.0);
+        }
+        self.frac
+    }
+}
+
+fn read_cpu_times() -> Option<CpuTimes> {
+    parse_proc_stat(&std::fs::read_to_string("/proc/stat").ok()?)
+}
+
+pub fn idle_detection_supported() -> bool {
+    cfg!(target_os = "linux") && read_cpu_times().is_some()
+}
+
+#[cfg(target_os = "linux")]
+fn read_throttle_count() -> Option<u64> {
+    let mut sum = 0u64;
+    let mut seen = false;
+    for entry in std::fs::read_dir("/sys/devices/system/cpu").ok()?.flatten() {
+        let dir = entry.path().join("thermal_throttle");
+        for name in ["core_throttle_count", "package_throttle_count"] {
+            if let Ok(text) = std::fs::read_to_string(dir.join(name)) {
+                if let Ok(v) = text.trim().parse::<u64>() {
+                    sum += v;
+                    seen = true;
+                }
+            }
+        }
+    }
+    seen.then_some(sum)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_throttle_count() -> Option<u64> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn read_cpu_temp_c() -> Option<f64> {
+    let mut max: Option<f64> = None;
+    let mut note = |milli: f64| {
+        let c = milli / 1000.0;
+        max = Some(max.map_or(c, |m| m.max(c)));
+    };
+    if let Ok(entries) = std::fs::read_dir("/sys/class/hwmon") {
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            let name = std::fs::read_to_string(dir.join("name")).unwrap_or_default();
+            if !matches!(name.trim(), "coretemp" | "k10temp" | "zenpower") {
+                continue;
+            }
+            if let Ok(files) = std::fs::read_dir(&dir) {
+                for f in files.flatten() {
+                    let fname = f.file_name().to_string_lossy().to_string();
+                    if fname.starts_with("temp") && fname.ends_with("_input") {
+                        if let Ok(t) = std::fs::read_to_string(f.path()) {
+                            if let Ok(v) = t.trim().parse::<f64>() {
+                                note(v);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir("/sys/class/thermal") {
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            if std::fs::read_to_string(dir.join("type"))
+                .unwrap_or_default()
+                .trim()
+                == "x86_pkg_temp"
+            {
+                if let Ok(t) = std::fs::read_to_string(dir.join("temp")) {
+                    if let Ok(v) = t.trim().parse::<f64>() {
+                        note(v);
+                    }
+                }
+            }
+        }
+    }
+    max
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_cpu_temp_c() -> Option<f64> {
+    None
+}
+
 pub struct IdleGate {
     speed_permille: AtomicU32,
-    zero_at_load_percent: u8,
+    config: IdleConfig,
 }
 
 impl IdleGate {
-    pub fn start(zero_at_load_percent: u8) -> Arc<Self> {
+    pub fn start(config: IdleConfig) -> Arc<Self> {
         let gate = Arc::new(Self {
             speed_permille: AtomicU32::new(FULL_SPEED),
-            zero_at_load_percent: zero_at_load_percent.clamp(1, 100),
+            config,
         });
         let weak = Arc::downgrade(&gate);
         thread::spawn(move || sample_loop(weak));
         gate
     }
 
-    pub fn zero_at_load_percent(&self) -> u8 {
-        self.zero_at_load_percent
+    pub fn config(&self) -> IdleConfig {
+        self.config
     }
 
     pub fn speed_permille(&self) -> u32 {
@@ -121,7 +295,7 @@ impl IdleGate {
     pub(crate) fn manual(speed_permille: u32) -> Arc<Self> {
         Arc::new(Self {
             speed_permille: AtomicU32::new(speed_permille),
-            zero_at_load_percent: DEFAULT_IDLE_MAX_LOAD_PERCENT,
+            config: IdleConfig::default(),
         })
     }
 
@@ -131,37 +305,143 @@ impl IdleGate {
     }
 }
 
+struct Smoothed(Option<f64>);
+
+impl Smoothed {
+    fn push(&mut self, raw: f64) -> f64 {
+        let v = match self.0 {
+            Some(s) => s + (raw - s) * SMOOTHING,
+            None => raw,
+        };
+        self.0 = Some(v);
+        v
+    }
+}
+
+struct PsiSampler {
+    paths: Vec<PathBuf>,
+    prev: HashMap<PathBuf, u64>,
+    samples_since_refresh: u32,
+    smoothed: Smoothed,
+}
+
+impl PsiSampler {
+    fn new() -> Self {
+        Self {
+            paths: Vec::new(),
+            prev: HashMap::new(),
+            samples_since_refresh: CGROUP_REFRESH_SAMPLES,
+            smoothed: Smoothed(None),
+        }
+    }
+
+    fn refresh_paths(&mut self) {
+        let root = Path::new("/sys/fs/cgroup");
+        let own = std::fs::read_to_string("/proc/self/cgroup")
+            .ok()
+            .and_then(|t| own_cgroup_path(&t))
+            .unwrap_or_default();
+        let mut paths = sibling_pressure_files(root, &own);
+        if paths.is_empty() {
+            let rootfile = root.join("cpu.pressure");
+            if rootfile.is_file() {
+                paths.push(rootfile);
+            }
+        }
+        self.paths = paths;
+        self.samples_since_refresh = 0;
+    }
+
+    fn sample(&mut self, elapsed: Duration) -> Option<f64> {
+        if self.samples_since_refresh >= CGROUP_REFRESH_SAMPLES {
+            self.refresh_paths();
+        }
+        self.samples_since_refresh += 1;
+        let elapsed_us = elapsed.as_micros() as f64;
+        if elapsed_us <= 0.0 {
+            return None;
+        }
+        let mut worst: Option<f64> = None;
+        let mut next = HashMap::new();
+        for path in &self.paths {
+            let Some(total) = std::fs::read_to_string(path)
+                .ok()
+                .and_then(|t| parse_pressure_some_total(&t))
+            else {
+                continue;
+            };
+            if let Some(prev) = self.prev.get(path) {
+                let pct = total.saturating_sub(*prev) as f64 / elapsed_us * 100.0;
+                worst = Some(worst.map_or(pct, |w: f64| w.max(pct)));
+            }
+            next.insert(path.clone(), total);
+        }
+        self.prev = next;
+        worst.map(|w| self.smoothed.push(w))
+    }
+}
+
 fn sample_loop(gate: Weak<IdleGate>) {
-    let mut prev = read_cpu_times();
-    let mut smoothed: Option<f64> = None;
-    let mut last_logged_workers_pct = u32::MAX;
+    let mut prev_cpu = read_cpu_times();
+    let mut load = Smoothed(None);
+    let mut psi = PsiSampler::new();
+    let mut governor = ThrottleGovernor::default();
+    let mut prev_throttle = read_throttle_count();
+    let mut last_tick = Instant::now();
+    let mut last_logged = u32::MAX;
     loop {
         thread::sleep(SAMPLE_INTERVAL);
         let Some(gate) = gate.upgrade() else { return };
-        let cur = read_cpu_times();
-        if let (Some(p), Some(c)) = (prev, cur) {
-            if let Some(raw) = foreign_load(p, c) {
-                let load = match smoothed {
-                    Some(s) => s + (raw - s) * LOAD_SMOOTHING,
-                    None => raw,
-                };
-                smoothed = Some(load);
-                let limit = f64::from(gate.zero_at_load_percent) / 100.0;
-                let speed = speed_permille(load, limit);
-                gate.speed_permille.store(speed, Ordering::Relaxed);
-                let pct = speed / 100 * 10;
-                if pct != last_logged_workers_pct {
-                    last_logged_workers_pct = pct;
-                    eprintln!(
-                        "[idle] other CPU load {:.0}% (zero threads at {}%): mining at {}% of threads",
-                        load * 100.0,
-                        gate.zero_at_load_percent,
-                        speed / 10
-                    );
-                }
-            }
+        let cfg = gate.config;
+        let elapsed = last_tick.elapsed();
+        last_tick = Instant::now();
+
+        let cur_cpu = read_cpu_times();
+        let load_pct = match (prev_cpu, cur_cpu) {
+            (Some(p), Some(c)) => foreign_load(p, c).map(|l| load.push(l) * 100.0),
+            _ => None,
+        };
+        prev_cpu = cur_cpu;
+        let load_frac = load_pct
+            .map(|v| pressure_fraction(v, f64::from(cfg.max_load_percent)))
+            .unwrap_or(0.0);
+
+        let psi_pct = psi.sample(elapsed);
+        let psi_frac = psi_pct
+            .map(|v| pressure_fraction(v, f64::from(cfg.max_psi_percent)))
+            .unwrap_or(0.0);
+
+        let cur_throttle = read_throttle_count();
+        let events = match (prev_throttle, cur_throttle) {
+            (Some(p), Some(c)) => c.saturating_sub(p),
+            _ => 0,
+        };
+        prev_throttle = cur_throttle;
+        let governor_frac = governor.update(events);
+        let temp = read_cpu_temp_c();
+        let temp_frac = match (cfg.max_temp_c, temp) {
+            (Some(max), Some(t)) => temp_fraction(t, f64::from(max)),
+            _ => 0.0,
+        };
+        let thermal_frac = governor_frac.max(temp_frac);
+
+        let speed = speed_from_fractions(&[load_frac, psi_frac, thermal_frac]);
+        gate.speed_permille.store(speed, Ordering::Relaxed);
+
+        let bucket = speed / 100;
+        if bucket != last_logged {
+            last_logged = bucket;
+            eprintln!(
+                "[idle] load {:.0}%/{}% psi {}/{}% thermal {:.0}%{} -> mining at {}% of threads",
+                load_pct.unwrap_or(0.0),
+                cfg.max_load_percent,
+                psi_pct.map_or("n/a".to_string(), |v| format!("{v:.0}")),
+                cfg.max_psi_percent,
+                thermal_frac * 100.0,
+                temp.map_or(String::new(), |t| format!(" ({t:.0}C)")),
+                speed / 10
+            );
         }
-        prev = cur;
     }
 }
 
@@ -222,12 +502,21 @@ mod tests {
     }
 
     #[test]
-    fn speed_scales_linearly_to_zero_at_limit() {
-        assert_eq!(speed_permille(0.0, 0.8), 1000);
-        assert_eq!(speed_permille(0.4, 0.8), 500);
-        assert_eq!(speed_permille(0.79, 0.8), 12);
-        assert_eq!(speed_permille(0.8, 0.8), 0);
-        assert_eq!(speed_permille(0.95, 0.8), 0);
+    fn speed_is_one_minus_worst_signal() {
+        assert_eq!(speed_from_fractions(&[0.0, 0.0, 0.0]), 1000);
+        assert_eq!(speed_from_fractions(&[0.5, 0.0, 0.0]), 500);
+        assert_eq!(speed_from_fractions(&[0.1, 0.8, 0.3]), 200);
+        assert_eq!(speed_from_fractions(&[0.0, 0.0, 1.0]), 0);
+        assert_eq!(speed_from_fractions(&[2.0]), 0);
+        assert_eq!(speed_from_fractions(&[]), 1000);
+    }
+
+    #[test]
+    fn load_fraction_reaches_one_at_limit() {
+        assert_eq!(pressure_fraction(0.0, 80.0), 0.0);
+        assert_eq!(pressure_fraction(40.0, 80.0), 0.5);
+        assert_eq!(pressure_fraction(80.0, 80.0), 1.0);
+        assert_eq!(pressure_fraction(95.0, 80.0), 1.0);
     }
 
     #[test]
@@ -244,5 +533,75 @@ mod tests {
         let gate = IdleGate::manual(500);
         let running: Vec<bool> = (0..4).map(|i| gate.worker_allowed(i, 4)).collect();
         assert_eq!(running, vec![true, true, false, false]);
+    }
+
+    #[test]
+    fn parses_pressure_some_total_not_full() {
+        let text = "some avg10=16.25 avg60=13.89 avg300=12.38 total=7040946433\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=5\n";
+        assert_eq!(parse_pressure_some_total(text), Some(7040946433));
+        assert_eq!(parse_pressure_some_total("full total=5"), None);
+        assert_eq!(parse_pressure_some_total(""), None);
+    }
+
+    #[test]
+    fn parses_cgroup_v2_path() {
+        assert_eq!(
+            own_cgroup_path("0::/system.slice/scruple-miner.service\n"),
+            Some("/system.slice/scruple-miner.service".into())
+        );
+        assert_eq!(own_cgroup_path("12:cpu:/foo\n"), None);
+    }
+
+    #[test]
+    fn sibling_walk_excludes_own_cgroup_at_every_level() {
+        let root = std::env::temp_dir().join(format!("scruple-idle-cg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for d in [
+            "user.slice",
+            "system.slice/scruple-miner.service",
+            "system.slice/sshd.service",
+            "machine.slice",
+        ] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+            std::fs::write(root.join(d).join("cpu.pressure"), "some total=1\n").unwrap();
+        }
+        std::fs::write(root.join("system.slice/cpu.pressure"), "some total=1\n").unwrap();
+        let found = sibling_pressure_files(&root, "/system.slice/scruple-miner.service");
+        let rel: Vec<String> = found
+            .iter()
+            .map(|p| p.strip_prefix(&root).unwrap().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(
+            rel,
+            vec![
+                "machine.slice/cpu.pressure",
+                "system.slice/sshd.service/cpu.pressure",
+                "user.slice/cpu.pressure",
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn throttle_governor_ramps_down_fast_and_recovers_slowly() {
+        let mut g = ThrottleGovernor::default();
+        assert_eq!(g.update(0), 0.0);
+        assert_eq!(g.update(5), 0.25);
+        assert_eq!(g.update(1), 0.5);
+        let after = g.update(0);
+        assert!((after - 0.48).abs() < 1e-9);
+        for _ in 0..10 {
+            g.update(3);
+        }
+        assert_eq!(g.update(1), 1.0);
+    }
+
+    #[test]
+    fn temp_fraction_ramps_over_ten_degrees_below_limit() {
+        assert_eq!(temp_fraction(60.0, 85.0), 0.0);
+        assert_eq!(temp_fraction(75.0, 85.0), 0.0);
+        assert_eq!(temp_fraction(80.0, 85.0), 0.5);
+        assert_eq!(temp_fraction(85.0, 85.0), 1.0);
+        assert_eq!(temp_fraction(99.0, 85.0), 1.0);
     }
 }

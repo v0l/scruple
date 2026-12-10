@@ -195,7 +195,7 @@ pub fn spawn_continuous_miner(
     mut known_used: HashSet<Hash32>,
     threads: usize,
     full_mem: bool,
-    idle_max_load: Option<u8>,
+    idle: Option<scruple::idle::IdleConfig>,
 ) -> JoinHandle<()> {
     let mode = if full_mem {
         RandomXMode::FullMemory
@@ -223,7 +223,7 @@ pub fn spawn_continuous_miner(
         wallet_dirty.store(true, Ordering::Release);
 
         let mut rx_miner = RandomXMiner::new(mode);
-        rx_miner.set_idle_gate(idle_max_load.map(scruple::idle::IdleGate::start));
+        rx_miner.set_idle_gate(idle.map(scruple::idle::IdleGate::start));
         let hash_counter = Arc::new(AtomicU64::new(0));
 
         // Background hashrate sampler (updates every second while mining).
@@ -381,7 +381,7 @@ pub fn spawn_single_block_miner(
     mut known_used: HashSet<Hash32>,
     threads: usize,
     full_mem: bool,
-    idle_max_load: Option<u8>,
+    idle: Option<scruple::idle::IdleConfig>,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
         // Hold macOS App Nap & idle-system-sleep inhibition for the entire
@@ -407,7 +407,7 @@ pub fn spawn_single_block_miner(
             RandomXMode::Light
         };
         let mut rx = RandomXMiner::new(mode);
-        rx.set_idle_gate(idle_max_load.map(scruple::idle::IdleGate::start));
+        rx.set_idle_gate(idle.map(scruple::idle::IdleGate::start));
         let counter = Arc::new(AtomicU64::new(0));
 
         while !miner_ctrl.single_cancel.load(Ordering::Relaxed) {
@@ -525,7 +525,7 @@ pub fn spawn_gui_pool_miner(
     miner_ctrl: Arc<MinerControl>,
     threads: usize,
     full_mem: bool,
-    idle_max_load: Option<u8>,
+    idle: Option<scruple::idle::IdleConfig>,
 ) -> JoinHandle<()> {
     miner_ctrl.total_hashes.store(0, Ordering::Relaxed);
     miner_ctrl.best_difficulty.store(0, Ordering::Relaxed);
@@ -598,7 +598,7 @@ pub fn spawn_gui_pool_miner(
 
         let cfg = PoolMineConfig::new(pool_url, reward_address, worker_name, threads, full_mem)
             .with_network(network)
-            .with_idle_max_load(idle_max_load);
+            .with_idle(idle);
         if let Err(e) = run_pool_miner_with_telemetry(&cfg, Arc::clone(&stop), Arc::clone(&tel)) {
             miner_ctrl.push_event(true, format!("Pool miner error: {e}"));
         }

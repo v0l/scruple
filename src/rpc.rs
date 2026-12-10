@@ -2102,7 +2102,7 @@ pub struct ContinuousMineConfig {
     pub poll_interval: Duration,
     /// How frequently live hashrate stats are printed to stderr (default 5s).
     pub stats_interval: Duration,
-    pub idle_max_load_percent: Option<u8>,
+    pub idle: Option<crate::idle::IdleConfig>,
 }
 
 /// Summary statistics returned when [`run_continuous_miner`] stops cleanly.
@@ -2211,11 +2211,7 @@ where
     );
 
     let mut miner = RandomXMiner::new(mode);
-    miner.set_idle_gate(
-        config
-            .idle_max_load_percent
-            .map(crate::idle::IdleGate::start),
-    );
+    miner.set_idle_gate(config.idle.map(crate::idle::IdleGate::start));
     let hash_counter = Arc::new(AtomicU64::new(0));
     let blocks_found = Arc::new(AtomicU64::new(0));
     let current_height = Arc::new(AtomicU64::new(0));
@@ -3293,7 +3289,7 @@ mod tests {
             max_blocks: Some(3),
             poll_interval: Duration::from_millis(200),
             stats_interval: Duration::from_secs(60),
-            idle_max_load_percent: None,
+            idle: None,
         };
         let stop = Arc::new(AtomicBool::new(false));
         let stats = run_continuous_miner_with_payout(&cfg, stop, |_height, _used| {
@@ -3538,7 +3534,7 @@ mod tests {
             max_blocks: Some(1),
             poll_interval: Duration::from_millis(200),
             stats_interval: Duration::from_secs(60),
-            idle_max_load_percent: None,
+            idle: None,
         };
         let err = run_continuous_miner(&cfg_no_path, Arc::new(AtomicBool::new(false))).unwrap_err();
         assert!(
@@ -3557,7 +3553,7 @@ mod tests {
             max_blocks: Some(1),
             poll_interval: Duration::from_millis(200),
             stats_interval: Duration::from_secs(60),
-            idle_max_load_percent: None,
+            idle: None,
         };
         let stats = run_continuous_miner(&cfg_reload, Arc::new(AtomicBool::new(false)))
             .expect("miner should reload rotated .cookie and mine 1 block");

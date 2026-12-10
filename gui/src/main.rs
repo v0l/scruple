@@ -990,7 +990,7 @@ impl ScrupleApp {
             known_used.clone(),
             threads,
             full_mem,
-            self.idle_max_load(),
+            self.idle_config(),
         ));
 
         let mode_label = if full_mem {
@@ -1003,8 +1003,10 @@ impl ScrupleApp {
         ));
     }
 
-    pub(crate) fn idle_max_load(&self) -> Option<u8> {
-        self.miner_idle_only.then_some(self.miner_idle_max_load)
+    pub(crate) fn idle_config(&self) -> Option<scruple::idle::IdleConfig> {
+        self.miner_idle_only.then(|| {
+            scruple::idle::IdleConfig::default().with_max_load(Some(self.miner_idle_max_load))
+        })
     }
 
     pub(crate) fn mine_single_block(&mut self, known_used: &HashSet<Hash32>) {
@@ -1034,7 +1036,7 @@ impl ScrupleApp {
             known_used.clone(),
             threads,
             full_mem,
-            self.idle_max_load(),
+            self.idle_config(),
         ));
 
         self.set_ok(format!(
@@ -1174,7 +1176,7 @@ impl ScrupleApp {
             Arc::clone(&self.miner),
             threads,
             full_mem,
-            self.idle_max_load(),
+            self.idle_config(),
         ));
         let mode_label = if full_mem {
             "Full-Memory 2 GB"
