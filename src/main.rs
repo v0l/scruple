@@ -219,8 +219,8 @@ enum Commands {
         /// CPU pressure stall (PSI some, other cgroups) percent at which threads reach zero, default 50 (implies --idle)
         #[arg(long, value_parser = clap::value_parser!(u8).range(1..=100))]
         idle_max_psi: Option<u8>,
-        /// CPU temperature in C at which threads reach zero, ramping down over the 10 C before (implies --idle); thermal throttle events always back off
-        #[arg(long, value_parser = clap::value_parser!(u8).range(30..=110))]
+        /// CPU temperature in C treated as TjMax, default the sensor's critical temp or 100; threads fall on a log scale of headroom, zero at TjMax (implies --idle)
+        #[arg(long, value_parser = clap::value_parser!(u8).range(40..=125))]
         idle_max_temp: Option<u8>,
     },
     /// Show mature, immature, and pending outgoing balances for a wallet

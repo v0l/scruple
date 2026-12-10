@@ -15,7 +15,9 @@ const WORKER_NICE: i32 = 19;
 const CGROUP_REFRESH_SAMPLES: u32 = 30;
 const THROTTLE_STEP_UP: f64 = 0.25;
 const THROTTLE_STEP_DOWN: f64 = 0.02;
-const TEMP_RAMP_DEGREES: f64 = 10.0;
+const TEMP_FLOOR_C: f64 = 30.0;
+const TEMP_SMOOTHING: f64 = 0.2;
+pub const DEFAULT_TJMAX_C: u8 = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IdleConfig {
@@ -140,8 +142,13 @@ pub fn pressure_fraction(value: f64, zero_at: f64) -> f64 {
     (value / zero_at).clamp(0.0, 1.0)
 }
 
-pub fn temp_fraction(temp_c: f64, max_c: f64) -> f64 {
-    ((temp_c - (max_c - TEMP_RAMP_DEGREES)) / TEMP_RAMP_DEGREES).clamp(0.0, 1.0)
+pub fn temp_fraction(temp_c: f64, tjmax_c: f64) -> f64 {
+    let span = tjmax_c - TEMP_FLOOR_C;
+    if span <= 0.0 {
+        return 1.0;
+    }
+    let headroom = (tjmax_c - temp_c).clamp(0.0, span);
+    1.0 - (1.0 + headroom).ln() / (1.0 + span).ln()
 }
 
 pub fn speed_from_fractions(fractions: &[f64]) -> u32 {
@@ -202,54 +209,56 @@ fn read_throttle_count() -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
-fn read_cpu_temp_c() -> Option<f64> {
-    let mut max: Option<f64> = None;
-    let mut note = |milli: f64| {
-        let c = milli / 1000.0;
-        max = Some(max.map_or(c, |m| m.max(c)));
-    };
-    if let Ok(entries) = std::fs::read_dir("/sys/class/hwmon") {
-        for entry in entries.flatten() {
-            let dir = entry.path();
-            let name = std::fs::read_to_string(dir.join("name")).unwrap_or_default();
-            if !matches!(name.trim(), "coretemp" | "k10temp" | "zenpower") {
-                continue;
-            }
-            if let Ok(files) = std::fs::read_dir(&dir) {
-                for f in files.flatten() {
-                    let fname = f.file_name().to_string_lossy().to_string();
-                    if fname.starts_with("temp") && fname.ends_with("_input") {
-                        if let Ok(t) = std::fs::read_to_string(f.path()) {
-                            if let Ok(v) = t.trim().parse::<f64>() {
-                                note(v);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if let Ok(entries) = std::fs::read_dir("/sys/class/thermal") {
-        for entry in entries.flatten() {
-            let dir = entry.path();
-            if std::fs::read_to_string(dir.join("type"))
-                .unwrap_or_default()
+fn read_cpu_temp() -> Option<(f64, Option<f64>)> {
+    read_cpu_temp_in(Path::new("/sys/class/hwmon"))
+}
+
+fn package_sensor_prefix(label: &str) -> bool {
+    let l = label.trim();
+    l.starts_with("Package id") || l == "Tctl" || l == "Tdie"
+}
+
+pub fn read_cpu_temp_in(hwmon_root: &Path) -> Option<(f64, Option<f64>)> {
+    let read_c = |p: PathBuf| -> Option<f64> {
+        Some(
+            std::fs::read_to_string(p)
+                .ok()?
                 .trim()
-                == "x86_pkg_temp"
-            {
-                if let Ok(t) = std::fs::read_to_string(dir.join("temp")) {
-                    if let Ok(v) = t.trim().parse::<f64>() {
-                        note(v);
-                    }
-                }
+                .parse::<f64>()
+                .ok()?
+                / 1000.0,
+        )
+    };
+    let mut hottest: Option<(f64, Option<f64>)> = None;
+    for entry in std::fs::read_dir(hwmon_root).ok()?.flatten() {
+        let dir = entry.path();
+        let name = std::fs::read_to_string(dir.join("name")).unwrap_or_default();
+        if !matches!(name.trim(), "coretemp" | "k10temp" | "zenpower") {
+            continue;
+        }
+        let mut chosen: Option<String> = None;
+        for n in 1..=64 {
+            let label =
+                std::fs::read_to_string(dir.join(format!("temp{n}_label"))).unwrap_or_default();
+            if package_sensor_prefix(&label) && dir.join(format!("temp{n}_input")).is_file() {
+                chosen = Some(format!("temp{n}"));
+                break;
             }
         }
+        let base = chosen.unwrap_or_else(|| "temp1".to_string());
+        let Some(t) = read_c(dir.join(format!("{base}_input"))) else {
+            continue;
+        };
+        let crit = read_c(dir.join(format!("{base}_crit")));
+        if hottest.map_or(true, |(h, _)| t > h) {
+            hottest = Some((t, crit));
+        }
     }
-    max
+    hottest
 }
 
 #[cfg(not(target_os = "linux"))]
-fn read_cpu_temp_c() -> Option<f64> {
+fn read_cpu_temp() -> Option<(f64, Option<f64>)> {
     None
 }
 
@@ -305,15 +314,22 @@ impl IdleGate {
     }
 }
 
-struct Smoothed(Option<f64>);
+struct Smoothed {
+    value: Option<f64>,
+    alpha: f64,
+}
 
 impl Smoothed {
+    fn new(alpha: f64) -> Self {
+        Self { value: None, alpha }
+    }
+
     fn push(&mut self, raw: f64) -> f64 {
-        let v = match self.0 {
-            Some(s) => s + (raw - s) * SMOOTHING,
+        let v = match self.value {
+            Some(s) => s + (raw - s) * self.alpha,
             None => raw,
         };
-        self.0 = Some(v);
+        self.value = Some(v);
         v
     }
 }
@@ -331,7 +347,7 @@ impl PsiSampler {
             paths: Vec::new(),
             prev: HashMap::new(),
             samples_since_refresh: CGROUP_REFRESH_SAMPLES,
-            smoothed: Smoothed(None),
+            smoothed: Smoothed::new(SMOOTHING),
         }
     }
 
@@ -383,7 +399,9 @@ impl PsiSampler {
 
 fn sample_loop(gate: Weak<IdleGate>) {
     let mut prev_cpu = read_cpu_times();
-    let mut load = Smoothed(None);
+    let mut load = Smoothed::new(SMOOTHING);
+    let mut temp_avg = Smoothed::new(TEMP_SMOOTHING);
+    let mut tjmax_cache: Option<f64> = None;
     let mut psi = PsiSampler::new();
     let mut governor = ThrottleGovernor::default();
     let mut prev_throttle = read_throttle_count();
@@ -418,11 +436,18 @@ fn sample_loop(gate: Weak<IdleGate>) {
         };
         prev_throttle = cur_throttle;
         let governor_frac = governor.update(events);
-        let temp = read_cpu_temp_c();
-        let temp_frac = match (cfg.max_temp_c, temp) {
-            (Some(max), Some(t)) => temp_fraction(t, f64::from(max)),
-            _ => 0.0,
-        };
+        let temp = read_cpu_temp().map(|(t, crit)| {
+            if tjmax_cache.is_none() {
+                tjmax_cache = crit;
+            }
+            temp_avg.push(t)
+        });
+        let tjmax = cfg
+            .max_temp_c
+            .map(f64::from)
+            .or(tjmax_cache)
+            .unwrap_or(f64::from(DEFAULT_TJMAX_C));
+        let temp_frac = temp.map_or(0.0, |t| temp_fraction(t, tjmax));
         let thermal_frac = governor_frac.max(temp_frac);
 
         let speed = speed_from_fractions(&[load_frac, psi_frac, thermal_frac]);
@@ -438,7 +463,7 @@ fn sample_loop(gate: Weak<IdleGate>) {
                 psi_pct.map_or("n/a".to_string(), |v| format!("{v:.0}")),
                 cfg.max_psi_percent,
                 thermal_frac * 100.0,
-                temp.map_or(String::new(), |t| format!(" ({t:.0}C)")),
+                temp.map_or(String::new(), |t| format!(" ({t:.0}C of {tjmax:.0}C)")),
                 speed / 10
             );
         }
@@ -597,11 +622,53 @@ mod tests {
     }
 
     #[test]
-    fn temp_fraction_ramps_over_ten_degrees_below_limit() {
-        assert_eq!(temp_fraction(60.0, 85.0), 0.0);
-        assert_eq!(temp_fraction(75.0, 85.0), 0.0);
-        assert_eq!(temp_fraction(80.0, 85.0), 0.5);
-        assert_eq!(temp_fraction(85.0, 85.0), 1.0);
-        assert_eq!(temp_fraction(99.0, 85.0), 1.0);
+    fn temp_fraction_is_log_scaled_to_tjmax() {
+        assert!((temp_fraction(100.0, 100.0) - 1.0).abs() < 1e-9);
+        assert!(temp_fraction(30.0, 100.0).abs() < 1e-9);
+        assert!(temp_fraction(20.0, 100.0).abs() < 1e-9);
+        assert!(temp_fraction(120.0, 100.0) >= 1.0 - 1e-9);
+        let t60 = temp_fraction(60.0, 100.0);
+        let t80 = temp_fraction(80.0, 100.0);
+        let t95 = temp_fraction(95.0, 100.0);
+        assert!(t60 < 0.2, "{t60}");
+        assert!(t80 > 0.25 && t80 < 0.35, "{t80}");
+        assert!(t95 > 0.55, "{t95}");
+        assert!(t60 < t80 && t80 < t95);
+        assert!(t95 - t80 > t80 - t60 - 0.05);
+    }
+
+    #[test]
+    fn temp_reader_prefers_package_sensor_over_core_and_returns_crit() {
+        let root = std::env::temp_dir().join(format!("scruple-idle-hw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dev = root.join("hwmon6");
+        std::fs::create_dir_all(&dev).unwrap();
+        let w = |f: &str, v: &str| std::fs::write(dev.join(f), v).unwrap();
+        w("name", "coretemp\n");
+        w("temp1_label", "Package id 0\n");
+        w("temp1_input", "58000\n");
+        w("temp1_crit", "100000\n");
+        w("temp2_label", "Core 0\n");
+        w("temp2_input", "90000\n");
+        let other = root.join("hwmon1");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("name"), "nvme\n").unwrap();
+        std::fs::write(other.join("temp1_input"), "99000\n").unwrap();
+        assert_eq!(read_cpu_temp_in(&root), Some((58.0, Some(100.0))));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn temp_reader_uses_tctl_and_none_without_sensor() {
+        let root = std::env::temp_dir().join(format!("scruple-idle-hw2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(read_cpu_temp_in(&root), None);
+        let dev = root.join("hwmon5");
+        std::fs::create_dir_all(&dev).unwrap();
+        std::fs::write(dev.join("name"), "k10temp\n").unwrap();
+        std::fs::write(dev.join("temp1_label"), "Tctl\n").unwrap();
+        std::fs::write(dev.join("temp1_input"), "88250\n").unwrap();
+        assert_eq!(read_cpu_temp_in(&root), Some((88.25, None)));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
