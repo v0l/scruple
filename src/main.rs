@@ -210,18 +210,27 @@ enum Commands {
         /// Enable RandomX Full-Memory mode (~2 GB RAM dataset shared across threads for 5-10x faster CPU mining)
         #[arg(long, default_value_t = false)]
         full_mem: bool,
-        /// Mine only with spare CPU: scale worker threads down to zero as other-process CPU load, CPU pressure (PSI) or thermal throttling rises (Linux), worst signal wins; workers run at nice 19
+        /// Mine only with spare CPU: scale worker threads down to zero as other-process CPU load, CPU pressure or thermal state rises, worst enabled signal wins; workers run at low priority
         #[arg(long, default_value_t = false)]
         idle: bool,
         /// Other-process CPU load percent at which mining threads reach zero, default 80 (implies --idle)
         #[arg(long, value_parser = clap::value_parser!(u8).range(1..=100))]
         idle_max_load: Option<u8>,
-        /// CPU pressure stall (PSI some, other cgroups) percent at which threads reach zero, default 50 (implies --idle)
+        /// CPU pressure percent at which threads reach zero, default 50: PSI on Linux, run queue overcommit on macOS (implies --idle)
         #[arg(long, value_parser = clap::value_parser!(u8).range(1..=100))]
         idle_max_psi: Option<u8>,
-        /// CPU temperature in C treated as TjMax, default the sensor's critical temp or 100; threads fall on a log scale of headroom, zero at TjMax (implies --idle)
+        /// CPU temperature in C treated as TjMax, default the sensor's critical temp or 100; threads fall on a log scale of headroom, zero at TjMax (Linux, implies --idle)
         #[arg(long, value_parser = clap::value_parser!(u8).range(40..=125))]
         idle_max_temp: Option<u8>,
+        /// With --idle, ignore other-process CPU load
+        #[arg(long, default_value_t = false)]
+        no_idle_load: bool,
+        /// With --idle, ignore CPU pressure (PSI, run queue)
+        #[arg(long, default_value_t = false)]
+        no_idle_psi: bool,
+        /// With --idle, ignore temperature and thermal throttling and let the CPU manage its own heat
+        #[arg(long, default_value_t = false)]
+        no_idle_thermal: bool,
     },
     /// Show mature, immature, and pending outgoing balances for a wallet
     Balance {
@@ -2033,6 +2042,9 @@ fn run() -> Result<(), String> {
             idle_max_load,
             idle_max_psi,
             idle_max_temp,
+            no_idle_load,
+            no_idle_psi,
+            no_idle_thermal,
         } => {
             let idle_cfg = if idle
                 || idle_max_load.is_some()
@@ -2040,13 +2052,14 @@ fn run() -> Result<(), String> {
                 || idle_max_temp.is_some()
             {
                 if !scruple::idle::idle_detection_supported() {
-                    eprintln!("[warn] idle mining needs Linux; load, pressure and thermal scaling are unavailable on this platform");
+                    eprintln!("[warn] idle mining has no CPU usage source on this platform; mining at full threads");
                 }
                 Some(
                     scruple::idle::IdleConfig::default()
                         .with_max_load(idle_max_load)
                         .with_max_psi(idle_max_psi)
-                        .with_max_temp(idle_max_temp),
+                        .with_max_temp(idle_max_temp)
+                        .with_signals(!no_idle_load, !no_idle_psi, !no_idle_thermal),
                 )
             } else {
                 None
