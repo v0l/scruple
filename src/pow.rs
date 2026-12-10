@@ -690,8 +690,18 @@ impl RandomXMiner {
     /// Ensure the cache (and 2 GB dataset in `FullMemory` mode) is initialized for `seed`.
     /// Attempts OS Large Pages automatically and falls back cleanly to standard pages if unavailable.
     pub fn ensure_seed(&mut self, seed: Hash32) -> Result<(), PowError> {
+        let changed = self.alloc.current_seed != Some(seed) || self.alloc.dataset.is_none();
         self.alloc
-            .ensure_seed(self.mode, self.flags, &RealRxBackend, seed)
+            .ensure_seed(self.mode, self.flags, &RealRxBackend, seed)?;
+        if changed {
+            eprintln!(
+                "[randomx] mode={:?} large_pages={} flags={:?}",
+                self.mode,
+                self.using_large_pages(),
+                self.flags
+            );
+        }
+        Ok(())
     }
 
     fn create_worker_vm(&self) -> Result<RandomXVM, PowError> {
