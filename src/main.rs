@@ -216,7 +216,7 @@ enum Commands {
         /// Other-process CPU load percent at which mining threads reach zero, default 80 (implies --idle)
         #[arg(long, value_parser = clap::value_parser!(u8).range(1..=100))]
         idle_max_load: Option<u8>,
-        /// CPU pressure percent at which threads reach zero, default 50: PSI on Linux, run queue overcommit on macOS (implies --idle)
+        /// CPU pressure stall (PSI) percent at which threads reach zero, default 50; Linux only (implies --idle)
         #[arg(long, value_parser = clap::value_parser!(u8).range(1..=100))]
         idle_max_psi: Option<u8>,
         /// CPU temperature in C treated as TjMax, default the sensor's critical temp or 100; threads fall on a log scale of headroom, zero at TjMax (Linux, implies --idle)
@@ -225,7 +225,7 @@ enum Commands {
         /// With --idle, ignore other-process CPU load
         #[arg(long, default_value_t = false)]
         no_idle_load: bool,
-        /// With --idle, ignore CPU pressure (PSI, run queue)
+        /// With --idle, ignore CPU pressure stall (PSI, Linux only)
         #[arg(long, default_value_t = false)]
         no_idle_psi: bool,
         /// With --idle, ignore temperature and thermal throttling and let the CPU manage its own heat

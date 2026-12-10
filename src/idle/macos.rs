@@ -7,6 +7,7 @@ const THERMAL_NOTIFY_KEY: &[u8] = b"com.apple.system.thermalpressurelevel\0";
 const BACKGROUND_PRIORITY: libc::c_int = 0x1000;
 
 extern "C" {
+    fn mach_host_self() -> libc::c_uint;
     fn notify_register_check(name: *const libc::c_char, out_token: *mut libc::c_int) -> u32;
     fn notify_get_state(token: libc::c_int, state: *mut u64) -> u32;
     fn notify_cancel(token: libc::c_int) -> u32;
@@ -20,13 +21,6 @@ pub fn thermal_level_to_fraction(level: u64) -> f64 {
         3 => 0.85,
         _ => 1.0,
     }
-}
-
-pub fn run_queue_percent(load_avg_1m: f64, cpus: f64) -> f64 {
-    if cpus <= 0.0 {
-        return 0.0;
-    }
-    ((load_avg_1m / cpus) - 1.0).max(0.0) * 100.0
 }
 
 pub fn busy_from_ticks(user: u64, system: u64, nice: u64, idle: u64) -> CpuTimes {
@@ -43,7 +37,7 @@ fn host_ticks() -> Option<CpuTimes> {
     let mut count = libc::HOST_CPU_LOAD_INFO_COUNT;
     let rc = unsafe {
         libc::host_statistics(
-            libc::mach_host_self(),
+            mach_host_self(),
             libc::HOST_CPU_LOAD_INFO,
             (&mut info as *mut libc::host_cpu_load_info).cast::<libc::integer_t>(),
             &mut count,
@@ -69,19 +63,14 @@ fn thermal_level(token: libc::c_int) -> Option<u64> {
 
 pub struct Platform {
     thermal_token: Option<libc::c_int>,
-    cpus: f64,
 }
 
 impl Platform {
     pub fn new() -> Self {
         let mut token: libc::c_int = 0;
         let rc = unsafe { notify_register_check(THERMAL_NOTIFY_KEY.as_ptr().cast(), &mut token) };
-        let cpus = std::thread::available_parallelism()
-            .map(|n| n.get() as f64)
-            .unwrap_or(1.0);
         Self {
             thermal_token: (rc == 0).then_some(token),
-            cpus,
         }
     }
 
@@ -90,9 +79,7 @@ impl Platform {
     }
 
     pub fn pressure_percent(&mut self, _elapsed: Duration) -> Option<f64> {
-        let mut avg = [0f64; 1];
-        let n = unsafe { libc::getloadavg(avg.as_mut_ptr(), 1) };
-        (n == 1).then(|| run_queue_percent(avg[0], self.cpus))
+        None
     }
 
     pub fn thermal(&mut self, _elapsed: Duration) -> Thermal {
@@ -137,14 +124,6 @@ mod tests {
     }
 
     #[test]
-    fn run_queue_only_counts_overcommit() {
-        assert_eq!(run_queue_percent(5.0, 10.0), 0.0);
-        assert_eq!(run_queue_percent(10.0, 10.0), 0.0);
-        assert_eq!(run_queue_percent(15.0, 10.0), 50.0);
-        assert_eq!(run_queue_percent(1.0, 0.0), 0.0);
-    }
-
-    #[test]
     fn nice_ticks_are_not_busy() {
         let t = busy_from_ticks(100, 50, 400, 450);
         assert_eq!(t.busy, 150);
@@ -156,7 +135,7 @@ mod tests {
         let mut p = Platform::new();
         let t = p.cpu_times().expect("host_statistics");
         assert!(t.total > 0);
-        assert!(p.pressure_percent(Duration::from_secs(1)).is_some());
+        assert!(p.pressure_percent(Duration::from_secs(1)).is_none());
         assert!(p.thermal(Duration::from_secs(1)).throttle.is_some());
     }
 }
