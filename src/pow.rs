@@ -773,7 +773,7 @@ impl RandomXMiner {
             }
             while !cancel.load(Ordering::Acquire) {
                 if let Some(g) = &self.idle {
-                    g.wait_while_paused(&cancel);
+                    g.wait_until_allowed(0, 1, &cancel);
                     if cancel.load(Ordering::Acquire) {
                         break;
                     }
@@ -849,7 +849,7 @@ impl RandomXMiner {
                 }
                 while !cancel_w.load(Ordering::Acquire) && !found_w.load(Ordering::Acquire) {
                     if let Some(g) = &idle_w {
-                        g.wait_while_paused(&cancel_w);
+                        g.wait_until_allowed(worker_idx, worker_count, &cancel_w);
                         if cancel_w.load(Ordering::Acquire) {
                             break;
                         }
@@ -1080,7 +1080,7 @@ impl RandomXMiner {
                 }
                 while !cancel_w.load(Ordering::Acquire) {
                     if let Some(g) = &idle_w {
-                        g.wait_while_paused(&cancel_w);
+                        g.wait_until_allowed(worker_idx, worker_count, &cancel_w);
                         if cancel_w.load(Ordering::Acquire) {
                             break;
                         }
@@ -1315,7 +1315,7 @@ mod tests {
     }
 
     #[test]
-    fn paused_idle_gate_stops_hashing_until_resumed() {
+    fn zero_speed_gate_stops_hashing_and_partial_speed_resumes() {
         let params = NetworkParams::for_network(Network::Devnet);
         let seed = genesis_randomx_seed(&params);
         let template = BlockHeader {
@@ -1326,7 +1326,7 @@ mod tests {
             target_bits: 0x1d00ffff,
             nonce: 0,
         };
-        let gate = IdleGate::manual(true);
+        let gate = IdleGate::manual(0);
         let cancel = Arc::new(AtomicBool::new(false));
         let hashes = Arc::new(AtomicU64::new(0));
         let (cancel_t, hashes_t, gate_t) =
@@ -1338,10 +1338,10 @@ mod tests {
         });
         thread::sleep(std::time::Duration::from_millis(4000));
         assert_eq!(hashes.load(Ordering::Relaxed), 0);
-        gate.set_paused(false);
+        gate.set_speed_permille(1000);
         thread::sleep(std::time::Duration::from_millis(1500));
         assert!(hashes.load(Ordering::Relaxed) > 0);
-        gate.set_paused(true);
+        gate.set_speed_permille(0);
         thread::sleep(std::time::Duration::from_millis(500));
         let frozen = hashes.load(Ordering::Relaxed);
         thread::sleep(std::time::Duration::from_millis(1000));

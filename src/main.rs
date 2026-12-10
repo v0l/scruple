@@ -204,16 +204,16 @@ enum Commands {
         /// Worker name reported to the mining pool when `--pool` is enabled
         #[arg(long, default_value = "default")]
         worker: String,
-        /// Number of CPU worker threads for RandomX mining
-        #[arg(long, default_value_t = 1)]
+        /// Maximum CPU worker threads for RandomX mining (default: all logical CPUs; with --idle the active count scales down from this)
+        #[arg(long, default_value_t = default_mining_threads())]
         threads: usize,
         /// Enable RandomX Full-Memory mode (~2 GB RAM dataset shared across threads for 5-10x faster CPU mining)
         #[arg(long, default_value_t = false)]
         full_mem: bool,
-        /// Mine only with idle CPU: pause when other processes use more than --idle-max-load percent of the CPU (Linux), and run workers at nice 19
+        /// Mine only with idle CPU: scale worker threads down to zero as other processes approach --idle-max-load percent of the CPU (Linux), and run workers at nice 19
         #[arg(long, default_value_t = false)]
         idle: bool,
-        /// Pause threshold for --idle as a percent of total CPU used by other processes (implies --idle)
+        /// Other-process CPU percent at which mining threads reach zero, default 80 (implies --idle)
         #[arg(long, value_parser = clap::value_parser!(u8).range(1..=100))]
         idle_max_load: Option<u8>,
     },
@@ -509,6 +509,12 @@ enum MultisigAction {
 
 /// Parse an exact decimal XSL amount (e.g. "0.1", "12", ".5") into grains without any
 /// floating-point rounding. Rejects signs, exponents, NaN/inf, more than 8 decimals, and `u64` overflow.
+fn default_mining_threads() -> usize {
+    thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+}
+
 fn parse_scruples(input: &str) -> Result<u64, String> {
     let s = input.trim();
     let (int_part, frac_part) = s.split_once('.').unwrap_or((s, ""));

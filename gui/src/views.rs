@@ -1125,12 +1125,12 @@ impl ScrupleApp {
 
                             ui.checkbox(
                                 &mut self.miner_idle_only,
-                                "Mine only with idle CPU (pause when other apps are busy)",
+                                "Mine only with idle CPU (scale threads down as other apps get busy)",
                             );
                             if self.miner_idle_only {
                                 ui.horizontal(|ui| {
                                     ui.label(
-                                        RichText::new("Pause above")
+                                        RichText::new("Zero threads at")
                                             .font(FontId::new(12.5, font_semibold()))
                                             .color(p.text_secondary),
                                     );

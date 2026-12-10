@@ -1,13 +1,13 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Weak};
 use std::thread;
 use std::time::Duration;
 
-pub const DEFAULT_IDLE_MAX_LOAD_PERCENT: u8 = 25;
+pub const DEFAULT_IDLE_MAX_LOAD_PERCENT: u8 = 80;
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
-const PAUSED_POLL: Duration = Duration::from_millis(200);
-const RESUME_AFTER_QUIET_SAMPLES: u32 = 3;
-const RESUME_HYSTERESIS: f64 = 0.8;
+const PARKED_POLL: Duration = Duration::from_millis(200);
+const LOAD_SMOOTHING: f64 = 0.5;
+const FULL_SPEED: u32 = 1000;
 const WORKER_NICE: i32 = 19;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,111 +66,97 @@ pub fn idle_detection_supported() -> bool {
     read_cpu_times().is_some()
 }
 
-#[derive(Debug, Clone)]
-pub struct IdlePolicy {
-    max_load: f64,
-    paused: bool,
-    quiet_samples: u32,
+pub fn speed_permille(load: f64, zero_at_load: f64) -> u32 {
+    if zero_at_load <= 0.0 || load >= zero_at_load {
+        return 0;
+    }
+    let frac = 1.0 - load.max(0.0) / zero_at_load;
+    (frac * f64::from(FULL_SPEED)).round() as u32
 }
 
-impl IdlePolicy {
-    pub fn new(max_load_percent: u8) -> Self {
-        Self {
-            max_load: f64::from(max_load_percent.clamp(1, 100)) / 100.0,
-            paused: false,
-            quiet_samples: 0,
-        }
-    }
-
-    pub fn paused(&self) -> bool {
-        self.paused
-    }
-
-    pub fn update(&mut self, load: f64) -> bool {
-        if load > self.max_load {
-            self.paused = true;
-            self.quiet_samples = 0;
-        } else if self.paused {
-            if load <= self.max_load * RESUME_HYSTERESIS {
-                self.quiet_samples += 1;
-                if self.quiet_samples >= RESUME_AFTER_QUIET_SAMPLES {
-                    self.paused = false;
-                    self.quiet_samples = 0;
-                }
-            } else {
-                self.quiet_samples = 0;
-            }
-        }
-        self.paused
-    }
+pub fn workers_allowed(total: usize, permille: u32) -> usize {
+    let n = (total as u64 * u64::from(permille.min(FULL_SPEED)) + 500) / u64::from(FULL_SPEED);
+    n as usize
 }
 
 pub struct IdleGate {
-    paused: AtomicBool,
-    max_load_percent: u8,
+    speed_permille: AtomicU32,
+    zero_at_load_percent: u8,
 }
 
 impl IdleGate {
-    pub fn start(max_load_percent: u8) -> Arc<Self> {
+    pub fn start(zero_at_load_percent: u8) -> Arc<Self> {
         let gate = Arc::new(Self {
-            paused: AtomicBool::new(false),
-            max_load_percent: max_load_percent.clamp(1, 100),
+            speed_permille: AtomicU32::new(FULL_SPEED),
+            zero_at_load_percent: zero_at_load_percent.clamp(1, 100),
         });
         let weak = Arc::downgrade(&gate);
-        thread::spawn(move || sample_loop(weak, max_load_percent));
+        thread::spawn(move || sample_loop(weak));
         gate
     }
 
-    pub fn max_load_percent(&self) -> u8 {
-        self.max_load_percent
+    pub fn zero_at_load_percent(&self) -> u8 {
+        self.zero_at_load_percent
     }
 
-    #[cfg(test)]
-    pub(crate) fn manual(paused: bool) -> Arc<Self> {
-        Arc::new(Self {
-            paused: AtomicBool::new(paused),
-            max_load_percent: 25,
-        })
+    pub fn speed_permille(&self) -> u32 {
+        self.speed_permille.load(Ordering::Relaxed)
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_paused(&self, paused: bool) {
-        self.paused.store(paused, Ordering::Relaxed);
+    pub fn worker_allowed(&self, idx: usize, total: usize) -> bool {
+        idx < workers_allowed(total, self.speed_permille())
     }
 
-    pub fn is_paused(&self) -> bool {
-        self.paused.load(Ordering::Relaxed)
-    }
-
-    pub fn wait_while_paused(&self, cancel: &AtomicBool) {
-        while self.is_paused() && !cancel.load(Ordering::Acquire) {
-            thread::sleep(PAUSED_POLL);
+    pub fn wait_until_allowed(&self, idx: usize, total: usize, cancel: &AtomicBool) {
+        while !self.worker_allowed(idx, total) && !cancel.load(Ordering::Acquire) {
+            thread::sleep(PARKED_POLL);
         }
     }
 
     pub fn lower_current_thread_priority(&self) {
         lower_thread_priority();
     }
+
+    #[cfg(test)]
+    pub(crate) fn manual(speed_permille: u32) -> Arc<Self> {
+        Arc::new(Self {
+            speed_permille: AtomicU32::new(speed_permille),
+            zero_at_load_percent: DEFAULT_IDLE_MAX_LOAD_PERCENT,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_speed_permille(&self, speed_permille: u32) {
+        self.speed_permille.store(speed_permille, Ordering::Relaxed);
+    }
 }
 
-fn sample_loop(gate: Weak<IdleGate>, max_load_percent: u8) {
-    let mut policy = IdlePolicy::new(max_load_percent);
+fn sample_loop(gate: Weak<IdleGate>) {
     let mut prev = read_cpu_times();
+    let mut smoothed: Option<f64> = None;
+    let mut last_logged_workers_pct = u32::MAX;
     loop {
         thread::sleep(SAMPLE_INTERVAL);
         let Some(gate) = gate.upgrade() else { return };
         let cur = read_cpu_times();
         if let (Some(p), Some(c)) = (prev, cur) {
-            if let Some(load) = foreign_load(p, c) {
-                let was_paused = policy.paused();
-                let now_paused = policy.update(load);
-                gate.paused.store(now_paused, Ordering::Relaxed);
-                if was_paused != now_paused {
+            if let Some(raw) = foreign_load(p, c) {
+                let load = match smoothed {
+                    Some(s) => s + (raw - s) * LOAD_SMOOTHING,
+                    None => raw,
+                };
+                smoothed = Some(load);
+                let limit = f64::from(gate.zero_at_load_percent) / 100.0;
+                let speed = speed_permille(load, limit);
+                gate.speed_permille.store(speed, Ordering::Relaxed);
+                let pct = speed / 100 * 10;
+                if pct != last_logged_workers_pct {
+                    last_logged_workers_pct = pct;
                     eprintln!(
-                        "[idle] other CPU load {:.0}% (limit {}%): mining {}",
+                        "[idle] other CPU load {:.0}% (zero threads at {}%): mining at {}% of threads",
                         load * 100.0,
-                        max_load_percent,
-                        if now_paused { "paused" } else { "resumed" }
+                        gate.zero_at_load_percent,
+                        speed / 10
                     );
                 }
             }
@@ -236,33 +222,27 @@ mod tests {
     }
 
     #[test]
-    fn pauses_at_once_and_resumes_after_quiet_samples() {
-        let mut p = IdlePolicy::new(25);
-        assert!(!p.update(0.10));
-        assert!(p.update(0.60));
-        assert!(p.update(0.10));
-        assert!(p.update(0.10));
-        assert!(!p.update(0.10));
+    fn speed_scales_linearly_to_zero_at_limit() {
+        assert_eq!(speed_permille(0.0, 0.8), 1000);
+        assert_eq!(speed_permille(0.4, 0.8), 500);
+        assert_eq!(speed_permille(0.79, 0.8), 12);
+        assert_eq!(speed_permille(0.8, 0.8), 0);
+        assert_eq!(speed_permille(0.95, 0.8), 0);
     }
 
     #[test]
-    fn hysteresis_band_keeps_paused() {
-        let mut p = IdlePolicy::new(25);
-        assert!(p.update(0.30));
-        for _ in 0..10 {
-            assert!(p.update(0.23));
-        }
+    fn worker_count_scales_with_speed() {
+        assert_eq!(workers_allowed(48, 1000), 48);
+        assert_eq!(workers_allowed(48, 500), 24);
+        assert_eq!(workers_allowed(48, 0), 0);
+        assert_eq!(workers_allowed(1, 400), 0);
+        assert_eq!(workers_allowed(1, 600), 1);
     }
 
     #[test]
-    fn loud_sample_resets_quiet_count() {
-        let mut p = IdlePolicy::new(25);
-        p.update(0.9);
-        p.update(0.0);
-        p.update(0.0);
-        assert!(p.update(0.5));
-        assert!(p.update(0.0));
-        assert!(p.update(0.0));
-        assert!(!p.update(0.0));
+    fn highest_indices_park_first() {
+        let gate = IdleGate::manual(500);
+        let running: Vec<bool> = (0..4).map(|i| gate.worker_allowed(i, 4)).collect();
+        assert_eq!(running, vec![true, true, false, false]);
     }
 }
