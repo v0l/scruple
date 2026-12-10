@@ -13,8 +13,8 @@ const SMOOTHING: f64 = 0.5;
 const FULL_SPEED: u32 = 1000;
 const WORKER_NICE: i32 = 19;
 const CGROUP_REFRESH_SAMPLES: u32 = 30;
-const THROTTLE_STEP_UP: f64 = 0.25;
-const THROTTLE_STEP_DOWN: f64 = 0.02;
+const THROTTLE_SMOOTHING: f64 = 0.2;
+const THROTTLE_ZERO_AT_TIME_FRACTION: f64 = 0.5;
 const TEMP_FLOOR_C: f64 = 30.0;
 const TEMP_SMOOTHING: f64 = 0.2;
 pub const DEFAULT_TJMAX_C: u8 = 100;
@@ -162,19 +162,24 @@ pub fn workers_allowed(total: usize, permille: u32) -> usize {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct ThrottleGovernor {
-    frac: f64,
+pub struct ThrottleSample {
+    pub package_ms: u64,
+    pub core_ms: u64,
+    pub cpus: u64,
 }
 
-impl ThrottleGovernor {
-    pub fn update(&mut self, throttle_events: u64) -> f64 {
-        if throttle_events > 0 {
-            self.frac = (self.frac + THROTTLE_STEP_UP).min(1.0);
-        } else {
-            self.frac = (self.frac - THROTTLE_STEP_DOWN).max(0.0);
-        }
-        self.frac
+pub fn throttled_time_fraction(prev: ThrottleSample, cur: ThrottleSample, elapsed_ms: f64) -> f64 {
+    if elapsed_ms <= 0.0 {
+        return 0.0;
     }
+    let package = cur.package_ms.saturating_sub(prev.package_ms) as f64 / elapsed_ms;
+    let cpus = cur.cpus.max(1) as f64;
+    let core = cur.core_ms.saturating_sub(prev.core_ms) as f64 / (elapsed_ms * cpus);
+    package.max(core).clamp(0.0, 1.0)
+}
+
+pub fn throttle_fraction(smoothed_time_fraction: f64) -> f64 {
+    (smoothed_time_fraction / THROTTLE_ZERO_AT_TIME_FRACTION).clamp(0.0, 1.0)
 }
 
 fn read_cpu_times() -> Option<CpuTimes> {
@@ -186,25 +191,33 @@ pub fn idle_detection_supported() -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn read_throttle_count() -> Option<u64> {
-    let mut sum = 0u64;
+fn read_throttle_sample() -> Option<ThrottleSample> {
+    let mut s = ThrottleSample::default();
     let mut seen = false;
     for entry in std::fs::read_dir("/sys/devices/system/cpu").ok()?.flatten() {
         let dir = entry.path().join("thermal_throttle");
-        for name in ["core_throttle_count", "package_throttle_count"] {
-            if let Ok(text) = std::fs::read_to_string(dir.join(name)) {
-                if let Ok(v) = text.trim().parse::<u64>() {
-                    sum += v;
-                    seen = true;
-                }
-            }
+        let read = |name: &str| -> Option<u64> {
+            std::fs::read_to_string(dir.join(name))
+                .ok()?
+                .trim()
+                .parse()
+                .ok()
+        };
+        if let Some(v) = read("package_throttle_total_time_ms") {
+            s.package_ms = s.package_ms.max(v);
+            seen = true;
+        }
+        if let Some(v) = read("core_throttle_total_time_ms") {
+            s.core_ms += v;
+            s.cpus += 1;
+            seen = true;
         }
     }
-    seen.then_some(sum)
+    seen.then_some(s)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn read_throttle_count() -> Option<u64> {
+fn read_throttle_sample() -> Option<ThrottleSample> {
     None
 }
 
@@ -403,8 +416,8 @@ fn sample_loop(gate: Weak<IdleGate>) {
     let mut temp_avg = Smoothed::new(TEMP_SMOOTHING);
     let mut tjmax_cache: Option<f64> = None;
     let mut psi = PsiSampler::new();
-    let mut governor = ThrottleGovernor::default();
-    let mut prev_throttle = read_throttle_count();
+    let mut throttle_avg = Smoothed::new(THROTTLE_SMOOTHING);
+    let mut prev_throttle = read_throttle_sample();
     let mut last_tick = Instant::now();
     let mut last_logged = u32::MAX;
     loop {
@@ -429,13 +442,17 @@ fn sample_loop(gate: Weak<IdleGate>) {
             .map(|v| pressure_fraction(v, f64::from(cfg.max_psi_percent)))
             .unwrap_or(0.0);
 
-        let cur_throttle = read_throttle_count();
-        let events = match (prev_throttle, cur_throttle) {
-            (Some(p), Some(c)) => c.saturating_sub(p),
-            _ => 0,
+        let cur_throttle = read_throttle_sample();
+        let throttle_time = match (prev_throttle, cur_throttle) {
+            (Some(p), Some(c)) => throttle_avg.push(throttled_time_fraction(
+                p,
+                c,
+                elapsed.as_secs_f64() * 1000.0,
+            )),
+            _ => 0.0,
         };
         prev_throttle = cur_throttle;
-        let governor_frac = governor.update(events);
+        let governor_frac = throttle_fraction(throttle_time);
         let temp = read_cpu_temp().map(|(t, crit)| {
             if tjmax_cache.is_none() {
                 tjmax_cache = crit;
@@ -608,17 +625,42 @@ mod tests {
     }
 
     #[test]
-    fn throttle_governor_ramps_down_fast_and_recovers_slowly() {
-        let mut g = ThrottleGovernor::default();
-        assert_eq!(g.update(0), 0.0);
-        assert_eq!(g.update(5), 0.25);
-        assert_eq!(g.update(1), 0.5);
-        let after = g.update(0);
-        assert!((after - 0.48).abs() < 1e-9);
-        for _ in 0..10 {
-            g.update(3);
-        }
-        assert_eq!(g.update(1), 1.0);
+    fn brief_throttle_blips_barely_move_the_throttle_signal() {
+        let prev = ThrottleSample {
+            package_ms: 1000,
+            core_ms: 5000,
+            cpus: 32,
+        };
+        let blip = ThrottleSample {
+            package_ms: 1000 + 227,
+            core_ms: 5000 + 14,
+            cpus: 32,
+        };
+        let f = throttled_time_fraction(prev, blip, 1000.0);
+        assert!((f - 0.227).abs() < 1e-9);
+        let mut avg = Smoothed::new(THROTTLE_SMOOTHING);
+        let smoothed = avg.push(0.0) * 0.8 + f * 0.2;
+        assert!(throttle_fraction(smoothed) < 0.1);
+    }
+
+    #[test]
+    fn sustained_throttling_drives_the_throttle_signal_to_one() {
+        let prev = ThrottleSample {
+            package_ms: 0,
+            core_ms: 0,
+            cpus: 8,
+        };
+        let cur = ThrottleSample {
+            package_ms: 600,
+            core_ms: 0,
+            cpus: 8,
+        };
+        let f = throttled_time_fraction(prev, cur, 1000.0);
+        assert_eq!(throttle_fraction(f), 1.0);
+        assert_eq!(throttle_fraction(0.0), 0.0);
+        let none = throttled_time_fraction(cur, cur, 1000.0);
+        assert_eq!(none, 0.0);
+        assert_eq!(throttled_time_fraction(prev, cur, 0.0), 0.0);
     }
 
     #[test]
