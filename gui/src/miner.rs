@@ -193,10 +193,13 @@ pub fn spawn_continuous_miner(
     miner_ctrl: Arc<MinerControl>,
     wallet_dirty: Arc<AtomicBool>,
     mut known_used: HashSet<Hash32>,
-    threads: usize,
-    full_mem: bool,
-    idle: Option<scruple::idle::IdleConfig>,
+    settings: MinerSettings,
 ) -> JoinHandle<()> {
+    let MinerSettings {
+        threads,
+        full_mem,
+        idle,
+    } = settings;
     let mode = if full_mem {
         RandomXMode::FullMemory
     } else {
@@ -379,10 +382,13 @@ pub fn spawn_single_block_miner(
     miner_ctrl: Arc<MinerControl>,
     wallet_dirty: Arc<AtomicBool>,
     mut known_used: HashSet<Hash32>,
-    threads: usize,
-    full_mem: bool,
-    idle: Option<scruple::idle::IdleConfig>,
+    settings: MinerSettings,
 ) -> JoinHandle<()> {
+    let MinerSettings {
+        threads,
+        full_mem,
+        idle,
+    } = settings;
     thread::spawn(move || {
         // Hold macOS App Nap & idle-system-sleep inhibition for the entire
         // lifetime of the single-block mine.
@@ -516,6 +522,13 @@ pub fn spawn_single_block_miner(
     })
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct MinerSettings {
+    pub threads: usize,
+    pub full_mem: bool,
+    pub idle: Option<scruple::idle::IdleConfig>,
+}
+
 /// Spawn a pooled RandomX miner worker connected to an external `scruple-pool-v1` server (`ws://` / `wss://`).
 pub fn spawn_gui_pool_miner(
     pool_url: String,
@@ -523,10 +536,13 @@ pub fn spawn_gui_pool_miner(
     worker_name: String,
     network: Network,
     miner_ctrl: Arc<MinerControl>,
-    threads: usize,
-    full_mem: bool,
-    idle: Option<scruple::idle::IdleConfig>,
+    settings: MinerSettings,
 ) -> JoinHandle<()> {
+    let MinerSettings {
+        threads,
+        full_mem,
+        idle,
+    } = settings;
     miner_ctrl.total_hashes.store(0, Ordering::Relaxed);
     miner_ctrl.best_difficulty.store(0, Ordering::Relaxed);
     miner_ctrl.pool_active.store(true, Ordering::SeqCst);
@@ -689,9 +705,11 @@ mod tests {
                 Arc::clone(&miner_ctrl),
                 Arc::clone(&wallet_dirty),
                 empty_used.clone(),
-                1,
-                false,
-                None,
+                MinerSettings {
+                    threads: 1,
+                    full_mem: false,
+                    idle: None,
+                },
             );
             h.join().unwrap();
             assert!(
@@ -732,9 +750,11 @@ mod tests {
             Arc::clone(&miner_ctrl),
             Arc::clone(&wallet_dirty),
             empty_used.clone(),
-            1,
-            false,
-            None,
+            MinerSettings {
+                threads: 1,
+                full_mem: false,
+                idle: None,
+            },
         );
         cancelled.join().unwrap();
         assert!(miner_ctrl.active_payout().is_none());
@@ -792,9 +812,11 @@ mod tests {
             "rig".into(),
             Network::Mainnet,
             Arc::clone(&ctrl),
-            1,
-            false,
-            None,
+            MinerSettings {
+                threads: 1,
+                full_mem: false,
+                idle: None,
+            },
         );
         h.join().unwrap();
         assert!(!ctrl.running.load(Ordering::SeqCst));

@@ -107,7 +107,7 @@ pub fn read_cpu_temp_in(hwmon_root: &Path) -> Option<(f64, Option<f64>)> {
             continue;
         };
         let crit = read_c(dir.join(format!("{base}_crit")));
-        if hottest.map_or(true, |(h, _)| t > h) {
+        if hottest.is_none_or(|(h, _)| t > h) {
             hottest = Some((t, crit));
         }
     }

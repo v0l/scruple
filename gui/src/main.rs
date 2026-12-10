@@ -52,7 +52,7 @@ use scruple::wallet::{KeyRecord, TxBuildPreview, Wallet, DEFAULT_GAP_LIMIT};
 use byoe::ByoeWizardState;
 use miner::{
     load_saved_pools, save_pools_atomic, spawn_continuous_miner, spawn_gui_pool_miner,
-    spawn_single_block_miner, MinerControl, SavedPoolEntry,
+    spawn_single_block_miner, MinerControl, MinerSettings, SavedPoolEntry,
 };
 use multisig::MultisigState;
 use power::ActivityGuard;
@@ -988,9 +988,11 @@ impl ScrupleApp {
             Arc::clone(&self.miner),
             Arc::clone(&self.wallet_dirty),
             known_used.clone(),
-            threads,
-            full_mem,
-            self.idle_config(),
+            MinerSettings {
+                threads,
+                full_mem,
+                idle: self.idle_config(),
+            },
         ));
 
         let mode_label = if full_mem {
@@ -1034,9 +1036,11 @@ impl ScrupleApp {
             Arc::clone(&self.miner),
             Arc::clone(&self.wallet_dirty),
             known_used.clone(),
-            threads,
-            full_mem,
-            self.idle_config(),
+            MinerSettings {
+                threads,
+                full_mem,
+                idle: self.idle_config(),
+            },
         ));
 
         self.set_ok(format!(
@@ -1174,9 +1178,11 @@ impl ScrupleApp {
             worker,
             self.network,
             Arc::clone(&self.miner),
-            threads,
-            full_mem,
-            self.idle_config(),
+            MinerSettings {
+                threads,
+                full_mem,
+                idle: self.idle_config(),
+            },
         ));
         let mode_label = if full_mem {
             "Full-Memory 2 GB"
