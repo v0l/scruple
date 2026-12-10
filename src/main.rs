@@ -213,7 +213,7 @@ enum Commands {
         /// Mine only with spare CPU: scale worker threads down to zero as other-process CPU load, CPU pressure or thermal state rises, worst enabled signal wins; workers run at low priority
         #[arg(long, default_value_t = false)]
         idle: bool,
-        /// Other-process CPU load percent at which mining threads reach zero, default 80 (implies --idle)
+        /// Other-process CPU load percent at which mining threads reach zero, default 100 (implies --idle)
         #[arg(long, value_parser = clap::value_parser!(u8).range(1..=100))]
         idle_max_load: Option<u8>,
         /// CPU pressure stall (PSI) percent at which threads reach zero, default 50; Linux only (implies --idle)

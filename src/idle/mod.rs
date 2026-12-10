@@ -23,7 +23,7 @@ mod unsupported;
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 use unsupported as platform;
 
-pub const DEFAULT_IDLE_MAX_LOAD_PERCENT: u8 = 80;
+pub const DEFAULT_IDLE_MAX_LOAD_PERCENT: u8 = 100;
 pub const DEFAULT_IDLE_MAX_PSI_PERCENT: u8 = 50;
 pub const DEFAULT_TJMAX_C: u8 = 100;
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
@@ -425,6 +425,20 @@ mod tests {
         assert_eq!(signal_label(false, Some("5%".into())), "off");
         assert_eq!(signal_label(true, None), "n/a");
         assert_eq!(signal_label(true, Some("5%".into())), "5%");
+    }
+
+    #[test]
+    fn default_load_limit_is_100_percent_so_only_full_load_parks_everything() {
+        let cfg = IdleConfig::default();
+        assert_eq!(cfg.max_load_percent, 100);
+        assert_eq!(
+            pressure_fraction(80.0, f64::from(cfg.max_load_percent)),
+            0.8
+        );
+        assert_eq!(
+            pressure_fraction(100.0, f64::from(cfg.max_load_percent)),
+            1.0
+        );
     }
 
     #[test]
