@@ -504,6 +504,8 @@ fn hash_header_with_vm(vm: &RandomXVM, header: &BlockHeader) -> Result<Hash32, P
 /// (`ChainState::randomx_seed_for` of a known header), never a seed taken from untrusted input.
 pub struct SharedVerifier {
     flags: RandomXFlag,
+    dataset: Mutex<Option<(Hash32, SharedDataset)>>,
+    dataset_build: Mutex<()>,
     caches: Mutex<Vec<(Hash32, SharedCache)>>,
     cache_builds: AtomicU64,
 }
@@ -512,6 +514,8 @@ impl SharedVerifier {
     pub fn new() -> Self {
         Self {
             flags: RandomXFlag::get_recommended_flags(),
+            dataset: Mutex::new(None),
+            dataset_build: Mutex::new(()),
             caches: Mutex::new(Vec::with_capacity(MAX_CACHED_RANDOMX_VMS)),
             cache_builds: AtomicU64::new(0),
         }
@@ -519,6 +523,28 @@ impl SharedVerifier {
 
     pub fn cache_builds(&self) -> u64 {
         self.cache_builds.load(Ordering::Relaxed)
+    }
+
+    pub fn dataset_seed(&self) -> Option<Hash32> {
+        let dataset = self.dataset.lock().unwrap_or_else(|e| e.into_inner());
+        dataset.as_ref().map(|(seed, _)| *seed)
+    }
+
+    pub fn prepare_dataset(&self, seed: Hash32) -> Result<(), PowError> {
+        let _building = self.dataset_build.lock().unwrap_or_else(|e| e.into_inner());
+        if self.dataset_seed() == Some(seed) {
+            return Ok(());
+        }
+        let cache = self.cache_for(seed)?;
+        self.dataset.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let built = RealRxBackend.alloc_dataset(self.flags | RandomXFlag::FLAG_FULL_MEM, &cache)?;
+        *self.dataset.lock().unwrap_or_else(|e| e.into_inner()) = Some((seed, built));
+        Ok(())
+    }
+
+    fn dataset_for(&self, seed: Hash32) -> Option<SharedDataset> {
+        let dataset = self.dataset.lock().unwrap_or_else(|e| e.into_inner());
+        dataset.as_ref().filter(|(s, _)| *s == seed).map(|(_, d)| d.clone())
     }
 
     fn cache_for(&self, seed: Hash32) -> Result<SharedCache, PowError> {
@@ -541,6 +567,11 @@ impl SharedVerifier {
 
     /// RandomX hash of `header` under `seed`, identical to `RandomXEngine::hash_header`.
     pub fn hash_header(&self, seed: Hash32, header: &BlockHeader) -> Result<Hash32, PowError> {
+        if let Some(dataset) = self.dataset_for(seed) {
+            let vm = RandomXVM::new(self.flags | RandomXFlag::FLAG_FULL_MEM, None, Some(dataset.0))
+                .map_err(|e| PowError::RandomX(e.to_string()))?;
+            return hash_header_with_vm(&vm, header);
+        }
         let cache = self.cache_for(seed)?;
         let vm = RandomXVM::new(self.flags, Some(cache.0), None)
             .map_err(|e| PowError::RandomX(e.to_string()))?;
